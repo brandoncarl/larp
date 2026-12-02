@@ -131,6 +131,7 @@ fn register(name: &str, pid: i32, uid: u32, audit: &Audit) -> Result<Value, Stri
             );
         }
         let _session = admin::authenticate_existing()?;
+        let _writer = crate::storage::lock_registry()?;
         let mut current = Registry::load()?;
         if identity::unregistered_process(pid, uid, &current).as_deref() != Some(path.as_str()) {
             return Err("Caller or registration changed during approval; nothing was saved".into());

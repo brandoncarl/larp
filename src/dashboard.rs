@@ -187,6 +187,7 @@ fn route(request: &Request) -> Result<(u16, &'static str, String), String> {
         ("POST", "/api/change") => {
             let change: Change =
                 serde_json::from_slice(&request.body).map_err(|_| "invalid dashboard change")?;
+            let _writer = crate::storage::lock_registry()?;
             let mut registry = Registry::load()?;
             apply(&mut registry, change)?;
             registry.save()?;

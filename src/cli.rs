@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub fn run(args: &[String], _: &AdminSession) -> Result<(), String> {
+    let _writer = crate::storage::lock_registry()?;
     let mut registry = Registry::load()?;
     let mut changed = false;
     let mut import_report = None;

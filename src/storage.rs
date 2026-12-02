@@ -3,12 +3,14 @@ use rand_core::{OsRng, RngCore};
 use std::ffi::CStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const REGISTRY_FILE: &str = "registry.json";
 const ADMIN_FILE: &str = "admin.phc";
+const LOCK_FILE: &str = "registry.lock";
 const MAX_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn home_dir() -> Result<PathBuf, String> {
@@ -214,6 +216,34 @@ fn private_dir() -> Result<PathBuf, String> {
         migrate_at(&new, &old)?;
     }
     Ok(new)
+}
+
+pub(crate) fn lock_registry() -> Result<File, String> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(private_dir()?.join(LOCK_FILE))
+        .map_err(|_| "could not open LARP registry lock")?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "could not inspect LARP registry lock")?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.permissions().mode() & 0o777 != 0o600
+    {
+        return Err("LARP registry lock is not a private regular file".into());
+    }
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return Err("could not lock LARP registry".into());
+        }
+    }
 }
 
 fn read(name: &str) -> Result<Option<Vec<u8>>, String> {
