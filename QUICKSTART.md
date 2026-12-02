@@ -61,4 +61,4 @@ If LARP is stopped, the MCP connection stays open and tool calls return a retrya
 
 An `exec` grant is separate and allows arbitrary commands in the project. Add it only if that client needs it: `permission add codex exec demo`.
 
-Upgrading from LARP 0.1.8 or earlier? Configuration moves from `~/.config/larp` to `~/.madscience/larp` automatically. Run `larp admin` once before `larp start`: it lists every client, command, secret reference, binding, and grant in your existing registry, asks you to confirm, creates the 1Password signing key item, and signs the registry. Then run `command update` for each saved command shown as `UNPINNED` in `command list` to pin its executable.
+Upgrading from LARP 0.1.8 or earlier? Move `~/.config/larp` to `~/.madscience/larp` by hand (LARP stops and tells you to if you forget). Then run `larp admin` once before `larp start`: it lists every client, command, secret reference, binding, and grant in your existing registry, asks you to confirm, creates the 1Password signing key item, and signs the registry. Then run `command update` for each saved command shown as `UNPINNED` in `command list` to pin its executable.

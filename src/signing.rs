@@ -254,7 +254,7 @@ pub fn high_water(dir: &Path) -> Result<Option<u64>, String> {
 }
 
 pub fn record_high_water(dir: &Path, counter: u64) -> Result<(), String> {
-    storage::write_at(dir, HIGH_WATER_FILE, counter.to_string().as_bytes(), true)
+    storage::write_at(dir, HIGH_WATER_FILE, counter.to_string().as_bytes())
 }
 
 pub fn rollback_error(counter: u64, high_water: u64) -> String {
@@ -477,7 +477,7 @@ pub(crate) mod tests {
     }
 
     fn verifier(dir: &Path, signer: &RegistrySigner) -> Verifier {
-        storage::write_at(dir, ANCHOR_FILE, &signer.anchor().to_bytes().unwrap(), true).unwrap();
+        storage::write_at(dir, ANCHOR_FILE, &signer.anchor().to_bytes().unwrap()).unwrap();
         let expected = signer.anchor().reference();
         let text = public_key_text(&signer.verifying_key());
         Verifier::new(
@@ -519,7 +519,7 @@ pub(crate) mod tests {
         let tampered = String::from_utf8(bytes)
             .unwrap()
             .replace("\"exec\":[\"demo\"]", "\"exec\":[\"demo\",\"prod\"]");
-        storage::write_at(&dir, REGISTRY_FILE, tampered.as_bytes(), true).unwrap();
+        storage::write_at(&dir, REGISTRY_FILE, tampered.as_bytes()).unwrap();
         let verifier = verifier(&dir, &signer);
         assert_eq!(verifier.load().err().unwrap(), INVALID);
         assert_eq!(rejection_code(INVALID), Some("REGISTRY_SIGNATURE_INVALID"));
@@ -546,7 +546,6 @@ pub(crate) mod tests {
             &dir,
             REGISTRY_FILE,
             b"{\"version\":1,\"clients\":{},\"projects\":{}}",
-            true,
         )
         .unwrap();
         assert!(unanchored.load().unwrap().is_empty());
@@ -603,7 +602,7 @@ pub(crate) mod tests {
             load_for_admin(&dir, &signer).err().unwrap(),
             HIGH_WATER_MISSING
         );
-        storage::write_at(&dir, HIGH_WATER_FILE, b"not a number", true).unwrap();
+        storage::write_at(&dir, HIGH_WATER_FILE, b"not a number").unwrap();
         assert_eq!(
             load_for_admin(&dir, &signer).err().unwrap(),
             HIGH_WATER_MISSING
@@ -660,19 +659,13 @@ pub(crate) mod tests {
         );
         assert!(!verifier.pin_from_anchor().unwrap());
         assert!(verifier.load().unwrap().is_empty());
-        storage::write_at(
-            &dir,
-            ANCHOR_FILE,
-            &signer.anchor().to_bytes().unwrap(),
-            true,
-        )
-        .unwrap();
+        storage::write_at(&dir, ANCHOR_FILE, &signer.anchor().to_bytes().unwrap()).unwrap();
         verifier.check_signer(&signer).unwrap();
         populated().save_at(&dir, &signer).unwrap();
         assert!(verifier.load().unwrap().clients.contains_key("agent"));
         // Replacing the anchor later does not re-read 1Password.
         let other = super::tests::signer("another long password");
-        storage::write_at(&dir, ANCHOR_FILE, &other.anchor().to_bytes().unwrap(), true).unwrap();
+        storage::write_at(&dir, ANCHOR_FILE, &other.anchor().to_bytes().unwrap()).unwrap();
         assert!(verifier.load().is_ok());
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
         fs::remove_dir_all(dir).unwrap();

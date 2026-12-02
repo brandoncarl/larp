@@ -631,9 +631,7 @@ mod tests {
         crate::storage::write_at(
             &registry,
             crate::storage::REGISTRY_FILE,
-            br#"{"version":1,"clients":{"agent":{"process":"/bin/agent","commands":[],"secrets":[],"exec":["demo"]}},"projects":{}}"#,
-            true,
-        )
+            br#"{"version":1,"clients":{"agent":{"process":"/bin/agent","commands":[],"secrets":[],"exec":["demo"]}},"projects":{}}"#)
         .unwrap();
         let verifier = crate::signing::Verifier::new(registry, Box::new(|_| panic!("no anchor")));
         let error = super::load_verified(&verifier, &audit, "-", "unverified", Some("abc"))
