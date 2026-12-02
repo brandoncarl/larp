@@ -11,6 +11,13 @@ use std::path::{Path, PathBuf};
 const REGISTRY_FILE: &str = "registry.json";
 const ADMIN_FILE: &str = "admin.phc";
 const LOCK_FILE: &str = "registry.lock";
+const AUDIT_FILES: [&str; 5] = [
+    "audit.jsonl",
+    "audit.1.jsonl",
+    "audit.2.jsonl",
+    "audit.3.jsonl",
+    "audit.4.jsonl",
+];
 const MAX_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn home_dir() -> Result<PathBuf, String> {
@@ -51,40 +58,49 @@ fn ensure_private_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn new_dir() -> Result<PathBuf, String> {
-    let base = home_dir()?.join(".config");
+/// `~/.madscience` is shared with other tools: create it private, but never
+/// tighten an existing directory beyond refusing unsafe ownership or modes.
+fn new_dir_in(home: &Path) -> Result<PathBuf, String> {
+    let base = home.join(".madscience");
     match DirBuilder::new().mode(0o700).create(&base) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(_) => return Err("could not create ~/.config".into()),
+        Err(_) => return Err("could not create ~/.madscience".into()),
     }
-    let metadata = fs::symlink_metadata(&base).map_err(|_| "could not inspect ~/.config")?;
+    let metadata = fs::symlink_metadata(&base).map_err(|_| "could not inspect ~/.madscience")?;
     if !metadata.file_type().is_dir()
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.permissions().mode() & 0o022 != 0
     {
-        return Err("~/.config is not a safe user-owned directory".into());
+        return Err("~/.madscience is not a safe user-owned directory".into());
     }
     let path = base.join("larp");
     ensure_private_dir(&path)?;
     Ok(path)
 }
 
-fn legacy_dir() -> Result<Option<PathBuf>, String> {
-    let path = home_dir()?.join("Library/Application Support/LARP");
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) => {
-            if !metadata.file_type().is_dir()
-                || metadata.uid() != unsafe { libc::geteuid() }
-                || metadata.permissions().mode() & 0o777 != 0o700
-            {
-                return Err("legacy LARP directory is not private to this user".into());
+/// Former configuration directories, newest first.
+fn legacy_dirs_in(home: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    for path in [
+        home.join(".config/larp"),
+        home.join("Library/Application Support/LARP"),
+    ] {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                if !metadata.file_type().is_dir()
+                    || metadata.uid() != unsafe { libc::geteuid() }
+                    || metadata.permissions().mode() & 0o777 != 0o700
+                {
+                    return Err("legacy LARP directory is not private to this user".into());
+                }
+                found.push(path);
             }
-            Ok(Some(path))
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err("could not inspect legacy LARP directory".into()),
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err("could not inspect legacy LARP directory".into()),
     }
+    Ok(found)
 }
 
 fn check_file(path: &Path) -> Result<(), String> {
@@ -198,6 +214,12 @@ fn migrate_at(new: &Path, old: &Path) -> Result<(), String> {
             .and_then(|directory| directory.sync_all())
             .map_err(|_| "could not sync legacy LARP directory")?;
     }
+    for name in AUDIT_FILES {
+        migrate_audit_file(new, old, name)?;
+    }
+    if fs::symlink_metadata(old.join(LOCK_FILE)).is_ok_and(|metadata| metadata.is_file()) {
+        fs::remove_file(old.join(LOCK_FILE)).map_err(|_| "could not remove legacy LARP lock")?;
+    }
     match fs::remove_dir(old) {
         Ok(()) => {}
         Err(error)
@@ -210,12 +232,46 @@ fn migrate_at(new: &Path, old: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn private_dir() -> Result<PathBuf, String> {
-    let new = new_dir()?;
-    if let Some(old) = legacy_dir()? {
+/// Move one audit log without copying or overwriting. Logs may exceed the
+/// data-file size limit, so they are linked into place rather than rewritten.
+/// A destination that already exists keeps the legacy file where it is.
+fn migrate_audit_file(new: &Path, old: &Path, name: &str) -> Result<(), String> {
+    let source = old.join(name);
+    let metadata = match fs::symlink_metadata(&source) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("could not inspect legacy LARP audit file".into()),
+    };
+    if !metadata.file_type().is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.permissions().mode() & 0o777 != 0o600
+        || metadata.nlink() != 1
+    {
+        return Err("legacy LARP audit file is not a private regular file".into());
+    }
+    match fs::hard_link(&source, new.join(name)) {
+        Ok(()) => {
+            fs::remove_file(&source).map_err(|_| "could not remove migrated LARP audit file")?;
+            File::open(new)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|_| "could not sync LARP configuration directory")?;
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(_) => Err("could not migrate LARP audit file".into()),
+    }
+}
+
+fn private_dir_in(home: &Path) -> Result<PathBuf, String> {
+    let new = new_dir_in(home)?;
+    for old in legacy_dirs_in(home)? {
         migrate_at(&new, &old)?;
     }
     Ok(new)
+}
+
+fn private_dir() -> Result<PathBuf, String> {
+    private_dir_in(&home_dir()?)
 }
 
 pub(crate) fn lock_registry() -> Result<File, String> {
@@ -272,12 +328,23 @@ pub fn config_dir() -> Result<PathBuf, String> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_dir(label: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "larp-{label}-{}-{}",
+        std::process::id(),
+        OsRng.next_u64()
+    ));
+    DirBuilder::new().mode(0o700).create(&path).unwrap();
+    path
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{migrate_at, read_at, write_at, ADMIN_FILE, REGISTRY_FILE};
+    use super::{migrate_at, private_dir_in, read_at, write_at, ADMIN_FILE, REGISTRY_FILE};
     use rand_core::{OsRng, RngCore};
     use std::fs::{self, DirBuilder};
     use std::os::unix::fs::symlink;
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
     fn dirs() -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
         let root = std::env::temp_dir().join(format!(
@@ -326,5 +393,105 @@ mod tests {
         assert!(write_at(&new, REGISTRY_FILE, b"replacement", true).is_err());
         assert_eq!(fs::read(target).unwrap(), b"untouched");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn private_file(path: &std::path::Path, contents: &[u8]) {
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap()
+            .write_all(contents)
+            .unwrap();
+    }
+
+    #[test]
+    fn migrates_dot_config_to_madscience_and_keeps_older_location_working() {
+        let home = crate::storage::test_dir("storage-home");
+        let config = home.join(".config");
+        let dot_config = config.join("larp");
+        let older = home.join("Library/Application Support/LARP");
+        DirBuilder::new().mode(0o755).create(&config).unwrap();
+        DirBuilder::new().mode(0o700).create(&dot_config).unwrap();
+        fs::create_dir_all(older.parent().unwrap()).unwrap();
+        DirBuilder::new().mode(0o700).create(&older).unwrap();
+        write_at(&dot_config, REGISTRY_FILE, b"registry", false).unwrap();
+        private_file(&dot_config.join("audit.jsonl"), b"{}\n");
+        private_file(&dot_config.join("registry.lock"), b"");
+        write_at(&older, ADMIN_FILE, b"verifier", false).unwrap();
+
+        let new = private_dir_in(&home).unwrap();
+        assert_eq!(new, home.join(".madscience/larp"));
+        for (path, mode) in [(home.join(".madscience"), 0o700), (new.clone(), 0o700)] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+        }
+        assert_eq!(read_at(&new, REGISTRY_FILE).unwrap().unwrap(), b"registry");
+        assert_eq!(read_at(&new, ADMIN_FILE).unwrap().unwrap(), b"verifier");
+        assert_eq!(fs::read(new.join("audit.jsonl")).unwrap(), b"{}\n");
+        assert!(!dot_config.exists());
+        assert!(!older.exists());
+        // A second run is a no-op.
+        assert_eq!(private_dir_in(&home).unwrap(), new);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn existing_madscience_directory_mode_is_left_alone() {
+        let home = crate::storage::test_dir("storage-home");
+        DirBuilder::new()
+            .mode(0o755)
+            .create(home.join(".madscience"))
+            .unwrap();
+        fs::set_permissions(home.join(".madscience"), fs::Permissions::from_mode(0o755)).unwrap();
+        private_dir_in(&home).unwrap();
+        assert_eq!(
+            fs::metadata(home.join(".madscience"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        fs::set_permissions(home.join(".madscience"), fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(private_dir_in(&home).is_err());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn dot_config_conflict_is_not_overwritten() {
+        let home = crate::storage::test_dir("storage-home");
+        let new = private_dir_in(&home).unwrap();
+        write_at(&new, REGISTRY_FILE, b"new", false).unwrap();
+        fs::create_dir_all(home.join(".config")).unwrap();
+        DirBuilder::new()
+            .mode(0o700)
+            .create(home.join(".config/larp"))
+            .unwrap();
+        write_at(&home.join(".config/larp"), REGISTRY_FILE, b"old", false).unwrap();
+        assert!(private_dir_in(&home).is_err());
+        assert_eq!(read_at(&new, REGISTRY_FILE).unwrap().unwrap(), b"new");
+        assert_eq!(
+            read_at(&home.join(".config/larp"), REGISTRY_FILE)
+                .unwrap()
+                .unwrap(),
+            b"old"
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn symlinked_legacy_directory_is_refused() {
+        let home = crate::storage::test_dir("storage-home");
+        let elsewhere = home.join("elsewhere");
+        DirBuilder::new().mode(0o700).create(&elsewhere).unwrap();
+        fs::create_dir_all(home.join(".config")).unwrap();
+        symlink(&elsewhere, home.join(".config/larp")).unwrap();
+        assert!(private_dir_in(&home).is_err());
+        fs::remove_dir_all(home).unwrap();
     }
 }

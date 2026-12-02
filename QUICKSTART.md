@@ -60,3 +60,5 @@ Install with `brew install brandoncarl/tap/larp`. Homebrew downloads a prebuilt 
 If LARP is stopped, the MCP connection stays open and tool calls return a retryable error. Start LARP and retry the call in the same chat. A bridge launched directly from a terminal has that terminal's caller identity; test client permissions through the registered MCP application.
 
 An `exec` grant is separate and allows arbitrary commands in the project. Add it only if that client needs it: `permission add codex exec demo`.
+
+Upgrading from LARP 0.1.8 or earlier? Configuration moves from `~/.config/larp` to `~/.madscience/larp` automatically.
