@@ -55,7 +55,10 @@ fn run() -> Result<(), String> {
             println!("1Password access approved");
             Ok(())
         }
-        ["start"] => runtime::start(),
+        ["start", args @ ..] => {
+            let timeout = parse_timeout(args)?;
+            runtime::start(timeout)
+        }
         ["admin"] => admin::repl(),
         ["dash"] => dashboard::start(),
         ["mcp"] => runtime::bridge(),
@@ -200,5 +203,48 @@ impl Drop for Client {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+fn parse_timeout(args: &[&str]) -> Result<std::time::Duration, String> {
+    let seconds = match args {
+        [] => 180,
+        ["--timeout", value] => value
+            .parse::<u64>()
+            .ok()
+            .filter(|seconds| *seconds > 0)
+            .ok_or("--timeout must be a positive whole number of seconds")?,
+        _ => return Err("usage: larp start [--timeout <seconds>]".into()),
+    };
+    let timeout = std::time::Duration::from_secs(seconds);
+    if std::time::Instant::now().checked_add(timeout).is_none() {
+        return Err("--timeout is too large".into());
+    }
+    Ok(timeout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_timeout;
+    use std::time::Duration;
+
+    #[test]
+    fn command_timeout_options() {
+        assert_eq!(parse_timeout(&[]).unwrap(), Duration::from_secs(180));
+        assert_eq!(
+            parse_timeout(&["--timeout", "600"]).unwrap(),
+            Duration::from_secs(600)
+        );
+        for args in [
+            vec!["--timeout"],
+            vec!["--timeout", "0"],
+            vec!["--timeout", "-1"],
+            vec!["--timeout", "1.5"],
+            vec!["--timeout", "abc"],
+            vec!["--timeout", "18446744073709551615"],
+            vec!["600"],
+        ] {
+            assert!(parse_timeout(&args).is_err(), "{args:?}");
+        }
     }
 }

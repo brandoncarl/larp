@@ -129,7 +129,7 @@ impl Drop for SocketCleanup {
     }
 }
 
-pub fn start() -> Result<(), String> {
+pub fn start(timeout: Duration) -> Result<(), String> {
     let max_connections = limits::configured("LARP_MAX_CONNECTIONS", 128, 4096)?;
     let connections = Counter::new(max_connections);
     check_runtime_dir()?;
@@ -143,7 +143,7 @@ pub fn start() -> Result<(), String> {
     crate::ui::start_banner();
     crate::ui::start_waiting();
     let _ = io::stdout().flush();
-    let runner = Arc::new(Runner::load(registry)?);
+    let runner = Arc::new(Runner::load(registry, timeout)?);
     let audit = Arc::new(Audit::new()?);
     crate::ui::start_ready(runner.secret_count());
     for connection in listener.incoming() {

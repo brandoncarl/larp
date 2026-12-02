@@ -17,9 +17,9 @@ use zeroize::Zeroize;
 use zeroize::Zeroizing;
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(180);
 
 pub struct Runner {
+    timeout: Duration,
     pub registry: Registry,
     values: Option<Arc<SecretValues>>,
     secrets: Arc<Mutex<SecretCache>>,
@@ -75,7 +75,7 @@ impl Runner {
         }
     }
 
-    pub fn load(registry: Registry) -> Result<Self, String> {
+    pub fn load(registry: Registry, timeout: Duration) -> Result<Self, String> {
         let max_commands = limits::configured("LARP_MAX_COMMANDS", 32, 1024)?;
         let path = runtime_path()?;
         let references = references(&registry);
@@ -87,6 +87,7 @@ impl Runner {
         }
         let values = Arc::new(values);
         Ok(Self {
+            timeout,
             registry,
             values: None,
             secrets: Arc::new(Mutex::new(SecretCache { references, values })),
@@ -143,6 +144,7 @@ impl Runner {
         }
         Ok(Self {
             registry,
+            timeout: self.timeout,
             values: Some(Arc::clone(&cache.values)),
             secrets: Arc::clone(&self.secrets),
             commands: Arc::clone(&self.commands),
@@ -319,7 +321,7 @@ impl Runner {
         let mut child = child_command
             .spawn()
             .map_err(|_| "could not start registered command")?;
-        let captured = match capture_process(&mut child, capture_limit, TIMEOUT, true) {
+        let captured = match capture_process(&mut child, capture_limit, self.timeout, true) {
             Ok(captured) => captured,
             Err(message) => {
                 unsafe {
@@ -792,6 +794,7 @@ pub(crate) mod tests {
             Arc::new(Zeroizing::new("dummy-secret-value".into())),
         )]));
         Runner {
+            timeout: Duration::from_secs(180),
             secrets: Arc::new(Mutex::new(SecretCache {
                 references: references(&registry),
                 values,

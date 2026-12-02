@@ -37,7 +37,7 @@ fn text(topic: Option<&str>, context: Context) -> Result<&'static str, String> {
 
   larp admin                  Manage clients, projects, and access
   larp dash                   Open the local permissions dashboard
-  larp start                  Approve 1Password and start the server
+  larp start [--timeout <seconds>]  Start the server (command timeout: 180 seconds)
   larp mcp                    Connect an MCP client
   larp auth                   Check 1Password access
   larp help [topic]           Show help
@@ -131,6 +131,7 @@ and grants no permissions. Other tools require a registered client.
 env is an optional absolute path to a NAME=op://... file.
 Caller-supplied references must be registered and granted to the client.
 Saved command bindings are injected from the cache with the command grant."#,
+        Some("start") => "larp start [--timeout <seconds>]\nApprove 1Password and start the server. Commands time out after 180 seconds by default.\n--timeout sets a positive whole number of seconds for each command.",
         Some("permission") => r#"Clients start with no access.
   permission add <client> command <project> <command-name>
   permission add <client> secret <project> <secret-name>
@@ -160,7 +161,7 @@ pub fn maybe_print(words: &[&str], context: Context) -> Result<bool, String> {
     match words {
         [] | ["help" | "--help" | "-h"] => print(None, context)?,
         ["help", topic] => print(Some(topic), context)?,
-        [topic @ ("mcp" | "dash"), "--help" | "-h"] => print(Some(topic), context)?,
+        [topic @ ("mcp" | "dash" | "start"), "--help" | "-h"] => print(Some(topic), context)?,
         ["help", topic, action] => print_action(topic, action)?,
         ["list", "--help" | "-h"] => print(Some("list"), context)?,
         [topic] if is_topic(topic) => print(Some(topic), context)?,
@@ -223,6 +224,8 @@ mod tests {
         assert!(maybe_print(&["help", "mcp"], Context::Cli).unwrap());
         assert!(!maybe_print(&["mcp"], Context::Cli).unwrap());
         assert!(!maybe_print(&["dash"], Context::Cli).unwrap());
+        assert!(maybe_print(&["start", "--help"], Context::Cli).unwrap());
+        assert!(!maybe_print(&["start"], Context::Cli).unwrap());
         assert!(maybe_print(&["dash", "--help"], Context::Cli).unwrap());
         assert!(!maybe_print(&["client", "list"], Context::Cli).unwrap());
         assert!(!maybe_print(&["list"], Context::Cli).unwrap());
