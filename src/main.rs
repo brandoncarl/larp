@@ -49,9 +49,7 @@ fn run() -> Result<(), String> {
     ) {
         harden_process()?;
         let session = admin::authenticate_existing()?;
-        if let Ok(signer) = session.signer() {
-            admin::print_registry_age(signer);
-        }
+        admin::print_registry_age(session.signer());
         return cli::run(&all_args, &session);
     }
     match words.as_slice() {

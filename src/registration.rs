@@ -144,7 +144,7 @@ fn register(
         // server pinned from 1Password, so a replaced local anchor or
         // verifier cannot produce a registry the server would accept.
         let session = admin::authenticate_existing()?;
-        let signer = session.signer()?;
+        let signer = session.signer();
         verifier.check_signer(signer)?;
         let _writer = crate::storage::lock_registry()?;
         let mut current = load(verifier, audit)?;

@@ -5,11 +5,7 @@ use crate::{
     signing::{self, Anchor, PendingKey, RegistrySigner},
     storage,
 };
-use argon2::{
-    password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
-    Algorithm, Argon2, Params, Version,
-};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 const MIN_PASSWORD_CHARS: usize = 12;
 const MAX_PASSWORD_BYTES: usize = 4096;
@@ -18,93 +14,61 @@ const IDLE_SECONDS: i32 = 15 * 60;
 /// An authenticated admin. It holds the registry signing key derived from
 /// the password, never the password itself.
 pub struct AdminSession {
-    signer: Option<RegistrySigner>,
+    signer: RegistrySigner,
 }
 
 impl AdminSession {
-    pub fn signer(&self) -> Result<&RegistrySigner, String> {
-        self.signer
-            .as_ref()
-            .ok_or_else(|| signing::SETUP_REQUIRED.into())
+    pub fn signer(&self) -> &RegistrySigner {
+        &self.signer
     }
 }
 
-fn hasher() -> Result<Argon2<'static>, String> {
-    let params = Params::new(19 * 1024, 2, 1, None)
-        .map_err(|_| "invalid admin password hashing parameters")?;
-    Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
+/// The local record of the signing key, `signing.json`, if there is one.
+///
+/// A password is checked by deriving the signing key from it and this
+/// record's salt and comparing the public key with the recorded one
+/// (`RegistrySigner::unlock`); there is no separate password verifier.
+/// `signing.json` is as writable by an agent as any user file, so this
+/// proves only that the password matches it. `larp start` is what checks
+/// the key against 1Password.
+fn local_anchor() -> Result<Option<Anchor>, String> {
+    storage::load_anchor()?
+        .map(|bytes| Anchor::parse(&bytes).map_err(|_| signing::ANCHOR_UNREADABLE.to_owned()))
+        .transpose()
 }
 
-fn hash_password(password: &str) -> Result<String, String> {
-    let salt = SaltString::generate(&mut OsRng);
-    hasher()?
-        .hash_password(password.as_bytes(), &salt)
-        .map(|hash| hash.to_string())
-        .map_err(|_| "could not hash admin password".into())
-}
-
-fn verify(password: &str, encoded: &[u8]) -> Result<bool, String> {
-    let encoded = std::str::from_utf8(encoded).map_err(|_| "invalid admin verifier")?;
-    let parsed = PasswordHash::new(encoded).map_err(|_| "invalid admin verifier")?;
-    Ok(hasher()?
-        .verify_password(password.as_bytes(), &parsed)
-        .is_ok())
-}
-
-fn authenticate() -> Result<Zeroizing<String>, String> {
-    let Some(mut encoded) = storage::load_admin()? else {
-        return Err("admin password is not set; run 'larp admin' first".into());
-    };
-    let password = read_password("Password: ")?;
-    let valid = verify(&password, &encoded)?;
-    encoded.zeroize();
-    if !valid {
-        return Err("incorrect admin password".into());
-    }
-    Ok(password)
-}
-
-/// Authenticate and derive the session's signing key from the local anchor.
-/// Without a matching anchor the session can only report `SETUP_REQUIRED`;
-/// `larp admin` is the one place that establishes or repairs the anchor.
+/// Authenticate against the local anchor for a dashboard, standalone
+/// command, or registration approval. `larp admin` is the one place that
+/// establishes or repairs the anchor.
 pub fn authenticate_existing() -> Result<AdminSession, String> {
-    let password = authenticate()?;
-    let signer = match storage::load_anchor()? {
-        Some(bytes) => Anchor::parse(&bytes)
-            .and_then(|anchor| RegistrySigner::unlock(&password, anchor))
-            .ok(),
-        None => None,
-    };
-    Ok(AdminSession { signer })
+    let anchor = local_anchor()?
+        .ok_or("admin password is not set (signing.json is missing); run 'larp admin' first")?;
+    let password = read_password("Password: ")?;
+    Ok(AdminSession {
+        signer: RegistrySigner::unlock(&password, anchor)?,
+    })
 }
 
 fn unlock_or_setup() -> Result<AdminSession, String> {
-    let fresh = storage::load_admin()?.is_none();
-    let password = if fresh {
-        println!("Set a LARP admin password. It will protect registry management.");
-        let first = read_password("New password: ")?;
-        validate_new_password(&first)?;
-        let second = read_password("Confirm new password: ")?;
-        if first != second {
-            return Err("passwords did not match".into());
+    let signer = match local_anchor()? {
+        Some(anchor) => {
+            let password = read_password("Password: ")?;
+            let signer = RegistrySigner::unlock(&password, anchor)?;
+            ensure_signed(&password, Some(signer))?
         }
-        first
-    } else {
-        authenticate()?
+        None => {
+            println!("Set a LARP admin password. It will protect registry management.");
+            let first = read_password("New password: ")?;
+            validate_new_password(&first)?;
+            let second = read_password("Confirm new password: ")?;
+            if first != second {
+                return Err("passwords did not match".into());
+            }
+            ensure_signed(&first, None)?
+        }
     };
-    let signer = ensure_signed(&password, fresh)?;
-    // Save a new verifier only after any existing registry was reviewed, so
-    // declining leaves the "no password over existing data" warning in place.
-    if fresh {
-        let mut encoded = hash_password(&password)?;
-        let result = storage::save_admin(encoded.as_bytes());
-        encoded.zeroize();
-        result?;
-    }
     print_registry_age(&signer);
-    Ok(AdminSession {
-        signer: Some(signer),
-    })
+    Ok(AdminSession { signer })
 }
 
 /// Print when the registry was last signed, so a restored older copy is
@@ -126,51 +90,31 @@ pub fn print_registry_age(signer: &RegistrySigner) {
 /// Phrase that confirms signing a registry that may have been tampered with.
 const TAMPER_PHRASE: &str = "sign possibly tampered registry";
 
-/// The local signing anchor (`signing.json`) as checked against the password.
-enum AnchorStatus {
-    Missing,
-    Unusable,
-    Usable(Box<RegistrySigner>),
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum RegistryState {
     /// No registry, or an empty one with no signing records: a fresh install.
     Empty,
     Verified,
     /// The registry or its signing records were changed or removed outside
-    /// LARP, or a password is being set over existing data. Every LARP save
+    /// LARP. Every LARP save
     /// signs, so a non-empty registry without a valid signature is always
     /// this.
     Suspicious(Vec<String>),
 }
 
-/// Establish the 1Password anchor if needed and sign an unverifiable
+/// Establish the 1Password anchor if there is no local one (`signer` is
+/// `None`, and `password` is the new password), and sign an unverifiable
 /// registry only after the administrator reviews it as possible tampering.
-fn ensure_signed(password: &str, fresh_password: bool) -> Result<RegistrySigner, String> {
+fn ensure_signed(password: &str, signer: Option<RegistrySigner>) -> Result<RegistrySigner, String> {
     let _writer = storage::lock_registry()?;
     let dir = storage::config_dir()?;
-    let anchor = match storage::read_at(&dir, storage::ANCHOR_FILE)? {
-        None => AnchorStatus::Missing,
-        Some(bytes) => match Anchor::parse(&bytes)
-            .and_then(|anchor| RegistrySigner::unlock(password, anchor))
-        {
-            Ok(signer) => AnchorStatus::Usable(Box::new(signer)),
-            Err(_) => AnchorStatus::Unusable,
-        },
-    };
-    let mut state = registry_state(&dir, &anchor, fresh_password)?;
-    // Without a usable local anchor LARP will create a new one. Look for an
+    let mut state = registry_state(&dir, signer.as_ref())?;
+    // Without a local anchor LARP will create a new one. Look for an
     // existing one in 1Password first: deleting the local signing records
     // must not make a tampered registry look like a first-time setup.
-    let vault = match anchor {
-        AnchorStatus::Usable(_) => None,
-        AnchorStatus::Unusable | AnchorStatus::Missing => {
-            if matches!(anchor, AnchorStatus::Unusable) {
-                crate::ui::note(
-                    "The local signing anchor (signing.json) does not match this admin password.",
-                );
-            }
+    let vault = match signer {
+        Some(_) => None,
+        None => {
             let vault = choose_vault()?;
             crate::ui::note(&format!(
                 "Checking 1Password vault '{vault}' for an existing signing key item; approve 1Password if prompted..."
@@ -208,10 +152,10 @@ fn ensure_signed(password: &str, fresh_password: bool) -> Result<RegistrySigner,
             adopted = Some(registry);
         }
     }
-    let signer = match (anchor, vault) {
-        (AnchorStatus::Usable(signer), _) => *signer,
-        (_, Some(vault)) => establish_anchor(password, &vault)?,
-        (_, None) => return Err("no 1Password vault was chosen for the signing key".into()),
+    let signer = match (signer, vault) {
+        (Some(signer), _) => signer,
+        (None, Some(vault)) => establish_anchor(password, &vault)?,
+        (None, None) => return Err("no 1Password vault was chosen for the signing key".into()),
     };
     if let Some(mut registry) = adopted {
         registry.save_at(&dir, &signer)?;
@@ -242,8 +186,7 @@ fn with_existing_anchor(state: RegistryState, vault: &str, existing: &[String]) 
 
 fn registry_state(
     dir: &std::path::Path,
-    anchor: &AnchorStatus,
-    fresh_password: bool,
+    signer: Option<&RegistrySigner>,
 ) -> Result<RegistryState, String> {
     let Some(bytes) = storage::read_at(dir, storage::REGISTRY_FILE)? else {
         return Ok(RegistryState::Empty);
@@ -251,11 +194,8 @@ fn registry_state(
     let signature = storage::read_at(dir, storage::SIGNATURE_FILE)?;
     let high_water = signing::high_water(dir);
     let mut reasons = Vec::new();
-    if fresh_password {
-        reasons.push("No admin password is set (admin.phc is missing), but a registry exists. You are setting a new password over existing data.".to_owned());
-    }
-    match (anchor, &signature) {
-        (AnchorStatus::Usable(signer), Some(signature)) => {
+    match (signer, &signature) {
+        (Some(signer), Some(signature)) => {
             match signing::verify(&signer.verifying_key(), &bytes, signature) {
                 Err(_) => reasons.push(
                     "registry.json does not match registry.sig: it was changed after LARP signed it."
@@ -273,17 +213,14 @@ fn registry_state(
                 },
             }
         }
-        (AnchorStatus::Usable(_), None) => reasons.push(
+        (Some(_), None) => reasons.push(
             "registry.sig is missing although signing.json exists: the signature was removed."
                 .into(),
         ),
-        (AnchorStatus::Unusable, _) => reasons.push(
-            "signing.json, the local record of the registry signing key, is unreadable or does not match your admin password.".into(),
-        ),
-        (AnchorStatus::Missing, Some(_)) => reasons.push(
+        (None, Some(_)) => reasons.push(
             "registry.sig exists but signing.json, the local record of the registry signing key, is missing.".into(),
         ),
-        (AnchorStatus::Missing, None) => {
+        (None, None) => {
             if !matches!(high_water, Ok(None)) {
                 reasons.push(
                     "registry.counter exists but registry.sig and signing.json are missing: this registry was signed before.".into(),
@@ -426,16 +363,11 @@ fn validate_new_password(password: &str) -> Result<(), String> {
 }
 
 fn change_password(session: &mut AdminSession) -> Result<(), String> {
-    let current_signer = session.signer()?;
-    let Some(mut encoded) = storage::load_admin()? else {
-        return Err("admin password is not set".into());
-    };
+    let current_signer = &session.signer;
+    // Check against the anchor this session unlocked, not signing.json as
+    // it is now on disk.
     let current = read_password("Current password: ")?;
-    let valid = verify(&current, &encoded)?;
-    encoded.zeroize();
-    if !valid {
-        return Err("incorrect admin password".into());
-    }
+    RegistrySigner::unlock(&current, current_signer.anchor().clone())?;
     let first = read_password("New password: ")?;
     validate_new_password(&first)?;
     let second = read_password("Confirm new password: ")?;
@@ -451,15 +383,11 @@ fn change_password(session: &mut AdminSession) -> Result<(), String> {
     crate::ui::note("Updating the signing key in 1Password; approve 1Password if prompted...");
     secrets::update_signing_item(&anchor.vault, &anchor.item, &pending.public_key_text())?;
     let signer = pending.into_signer(anchor.vault, anchor.item)?;
-    let mut replacement = hash_password(&first)?;
-    let result = storage::save_admin(replacement.as_bytes());
-    replacement.zeroize();
-    result?;
     storage::save_anchor(&signer.anchor().to_bytes()?)?;
     if registry_exists {
         registry.save_at(&dir, &signer)?;
     }
-    session.signer = Some(signer);
+    session.signer = signer;
     println!("Admin password changed. Restart larp start so it pins the new signing key.");
     Ok(())
 }
@@ -548,10 +476,11 @@ fn parse_repl_line(line: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adoption_summary, hash_password, parse_repl_line, registry_state, validate_new_password,
-        verify, with_existing_anchor, AnchorStatus, RegistryState,
+        adoption_summary, parse_repl_line, registry_state, validate_new_password,
+        with_existing_anchor, RegistryState,
     };
     use crate::registry::{Client, ClientIdentity, Project, RegisteredCommand, Registry};
+    use crate::signing::RegistrySigner;
     use crate::storage;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -609,8 +538,7 @@ mod tests {
 
     fn state_in(
         files: &[&str],
-        anchor: &AnchorStatus,
-        fresh: bool,
+        anchor: Option<&crate::signing::RegistrySigner>,
         signer: &crate::signing::RegistrySigner,
     ) -> RegistryState {
         let dir = storage::test_dir("admin-state");
@@ -626,7 +554,7 @@ mod tests {
                 let _ = std::fs::remove_file(dir.join(name));
             }
         }
-        let state = registry_state(&dir, anchor, fresh).unwrap();
+        let state = registry_state(&dir, anchor).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
         state
     }
@@ -635,38 +563,19 @@ mod tests {
     fn any_unverifiable_registry_is_tampering() {
         use storage::{HIGH_WATER_FILE, SIGNATURE_FILE};
         let signer = crate::signing::tests::signer(crate::signing::tests::PASSWORD);
-        let usable = AnchorStatus::Usable(Box::new(crate::signing::tests::signer(
-            crate::signing::tests::PASSWORD,
-        )));
-        for (files, anchor, fresh, expected) in [
-            (&[][..], &AnchorStatus::Missing, false, "not signed"),
-            (
-                &[SIGNATURE_FILE],
-                &AnchorStatus::Missing,
-                false,
-                "signing.json",
-            ),
+        let other = crate::signing::tests::signer(crate::signing::tests::PASSWORD);
+        for (files, anchor, expected) in [
+            (&[][..], None, "not signed"),
+            (&[SIGNATURE_FILE], None, "signing.json"),
             (
                 &[SIGNATURE_FILE, HIGH_WATER_FILE],
-                &AnchorStatus::Unusable,
-                false,
-                "signing.json",
+                Some(&other),
+                "does not match",
             ),
-            (
-                &[HIGH_WATER_FILE],
-                &AnchorStatus::Missing,
-                false,
-                "signed before",
-            ),
-            (
-                &[HIGH_WATER_FILE],
-                &usable,
-                false,
-                "registry.sig is missing",
-            ),
-            (&[], &AnchorStatus::Missing, true, "admin.phc is missing"),
+            (&[HIGH_WATER_FILE], None, "signed before"),
+            (&[HIGH_WATER_FILE], Some(&signer), "registry.sig is missing"),
         ] {
-            match state_in(files, anchor, fresh, &signer) {
+            match state_in(files, anchor, &signer) {
                 RegistryState::Suspicious(reasons) => assert!(
                     reasons.iter().any(|reason| reason.contains(expected)),
                     "{expected}: {reasons:?}"
@@ -716,41 +625,30 @@ mod tests {
     #[test]
     fn empty_unsigned_registry_is_a_fresh_install() {
         let dir = storage::test_dir("admin-fresh");
-        assert_eq!(
-            registry_state(&dir, &AnchorStatus::Missing, false).unwrap(),
-            RegistryState::Empty
-        );
+        assert_eq!(registry_state(&dir, None).unwrap(), RegistryState::Empty);
         storage::write_at(
             &dir,
             storage::REGISTRY_FILE,
             br#"{"version":1,"clients":{},"projects":{}}"#,
         )
         .unwrap();
-        assert_eq!(
-            registry_state(&dir, &AnchorStatus::Missing, false).unwrap(),
-            RegistryState::Empty
-        );
+        assert_eq!(registry_state(&dir, None).unwrap(), RegistryState::Empty);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn signed_registry_without_high_water_mark_is_flagged() {
-        let anchor = AnchorStatus::Usable(Box::new(crate::signing::tests::signer(
-            crate::signing::tests::PASSWORD,
-        )));
-        let AnchorStatus::Usable(signer) = &anchor else {
-            unreachable!()
-        };
+        let signer = crate::signing::tests::signer(crate::signing::tests::PASSWORD);
         let dir = storage::test_dir("admin-state");
         let mut registry = Registry::default();
         registry.projects.insert("demo".into(), Project::default());
-        registry.save_at(&dir, signer).unwrap();
+        registry.save_at(&dir, &signer).unwrap();
         assert_eq!(
-            registry_state(&dir, &anchor, false).unwrap(),
+            registry_state(&dir, Some(&signer)).unwrap(),
             RegistryState::Verified
         );
         std::fs::remove_file(dir.join(storage::HIGH_WATER_FILE)).unwrap();
-        match registry_state(&dir, &anchor, false).unwrap() {
+        match registry_state(&dir, Some(&signer)).unwrap() {
             RegistryState::Suspicious(reasons) => {
                 assert!(reasons[0].contains("registry.counter"), "{reasons:?}")
             }
@@ -774,20 +672,91 @@ mod tests {
     }
 
     #[test]
-    fn verifier_accepts_only_the_original_password() {
-        let encoded = hash_password("correct horse battery staple").unwrap();
-        assert!(verify("correct horse battery staple", encoded.as_bytes()).unwrap());
-        assert!(!verify("wrong horse battery staple", encoded.as_bytes()).unwrap());
+    fn the_signing_anchor_accepts_only_the_original_password() {
+        let signer = crate::signing::tests::signer("correct horse battery staple");
+        let anchor = signer.anchor().clone();
+        let unlocked =
+            RegistrySigner::unlock("correct horse battery staple", anchor.clone()).unwrap();
+        assert_eq!(unlocked.verifying_key(), signer.verifying_key());
+        assert_eq!(
+            RegistrySigner::unlock("wrong horse battery staple", anchor)
+                .err()
+                .unwrap(),
+            crate::signing::WRONG_PASSWORD
+        );
         assert!(validate_new_password("correct horse battery staple").is_ok());
         assert!(validate_new_password("short").is_err());
     }
 
+    /// Files exactly as `stack/12-root-owned-install` (the installed build)
+    /// wrote them, generated by that code with the password below. The
+    /// registry has the live installation's shape: pinned commands with
+    /// `env` maps and projects with every source-tracking field.
+    mod previous_release {
+        pub const PASSWORD: &str = "correct horse battery staple";
+        pub const REGISTRY: &str = r#"{"version":1,"clients":{"codex":{"process":"/Applications/Codex.app/Contents/Resources/codex","identity":{"kind":"signed","requirement":"identifier \"com.openai.codex\" and anchor apple generic"},"commands":[["demo","check"],["demo","deploy"]],"secrets":[],"exec":["demo"]},"tool":{"process":"/usr/local/bin/tool","identity":{"kind":"path_only"},"commands":[],"secrets":[["demo","API_TOKEN"]],"exec":[]}},"projects":{"demo":{"cwd":"/work/demo","commands":{"check":{"argv":["cargo","test"],"cwd":"/work/demo","env":{"API_TOKEN":"API_TOKEN"},"executable":"/Users/me/.cargo/bin/cargo"},"deploy":{"argv":["make","deploy","--yes"],"cwd":"/work/demo/app","env":{"API_TOKEN":"API_TOKEN","DEPLOY_KEY":"DEPLOY_KEY"},"executable":"/usr/bin/make"}},"secrets":{"API_TOKEN":"op://Project Dev/Credentials/API_TOKEN","DEPLOY_KEY":"op://Project Dev/Deploy/key"},"secret_sources":["/work/demo/.env.op","/work/demo/deploy.env.op"],"imported_secrets":["API_TOKEN","DEPLOY_KEY"],"command_sources":{"check":["/work/demo/.env.op"],"deploy":["/work/demo/.env.op","/work/demo/deploy.env.op"]}}}}"#;
+        pub const SIGNATURE: &str = r#"{"version":1,"counter":1796254798351,"signature":"gmc+ty2WHDHYd0TRBJq5fRcK53s1ktupS3cjZa3MdvZTLZR3ZT8ycVtdjM3lzNJTbxOA0eeuXiSRFdFwGzsdAA=="}"#;
+        pub const ANCHOR: &str = r#"{
+  "version": 1,
+  "vault": "abcvault1",
+  "item": "xyzitem2",
+  "salt": "enXMY0gMFF9X9SiQl31pBQ==",
+  "public_key": "larp-ed25519:Lc5Aa7BxezOCmIkNCQn4RL6jgF/2VwqmQX8N1yWfm5w="
+}"#;
+        pub const PUBLIC_KEY: &str = "larp-ed25519:Lc5Aa7BxezOCmIkNCQn4RL6jgF/2VwqmQX8N1yWfm5w=";
+        pub const COUNTER: &str = "1796254798351";
+        pub const ADMIN_PHC: &str = "$argon2id$v=19$m=19456,t=2,p=1$fs1gj4x0S++UcBcauNvUiQ$/7GUBVvi9FL6Y6ddzmAEgK6oIukMKQMGKfQyUofIBv0";
+    }
+
     #[test]
-    fn changed_password_replaces_the_old_verifier() {
-        let old = hash_password("original long password").unwrap();
-        let new = hash_password("replacement long password").unwrap();
-        assert!(verify("original long password", old.as_bytes()).unwrap());
-        assert!(!verify("original long password", new.as_bytes()).unwrap());
-        assert!(verify("replacement long password", new.as_bytes()).unwrap());
+    fn files_from_the_previous_release_load_with_the_same_password() {
+        use crate::signing::{self, Anchor, Verifier};
+        use previous_release as old;
+        let dir = storage::test_dir("admin-compat");
+        for (name, bytes) in [
+            (storage::REGISTRY_FILE, old::REGISTRY),
+            (storage::SIGNATURE_FILE, old::SIGNATURE),
+            (storage::ANCHOR_FILE, old::ANCHOR),
+            (storage::HIGH_WATER_FILE, old::COUNTER),
+            ("admin.phc", old::ADMIN_PHC),
+        ] {
+            storage::write_at(&dir, name, bytes.as_bytes()).unwrap();
+        }
+
+        // The admin password unlocks the recorded key; admin.phc is not read.
+        let anchor = Anchor::parse(old::ANCHOR.as_bytes()).unwrap();
+        assert!(RegistrySigner::unlock("wrong horse battery staple", anchor.clone()).is_err());
+        let signer = RegistrySigner::unlock(old::PASSWORD, anchor).unwrap();
+        assert_eq!(
+            registry_state(&dir, Some(&signer)).unwrap(),
+            RegistryState::Verified
+        );
+
+        // The admin load verifies and round-trips byte for byte.
+        let mut registry = signing::load_for_admin(&dir, &signer).unwrap();
+        assert_eq!(registry.counter, old::COUNTER.parse::<u64>().unwrap());
+        assert_eq!(serde_json::to_string(&registry).unwrap(), old::REGISTRY);
+
+        // larp start, pinning the key from 1Password, serves it.
+        let verifier = Verifier::new(
+            dir.clone(),
+            Box::new(|reference| {
+                assert_eq!(reference, "op://abcvault1/xyzitem2/public_key");
+                Ok(zeroize::Zeroizing::new(old::PUBLIC_KEY.to_owned()))
+            }),
+        );
+        assert!(verifier.load().unwrap().clients.contains_key("codex"));
+
+        // The next save rewrites identical registry bytes under a newer
+        // counter, still accepted by the running server, and drops admin.phc.
+        registry.save_at(&dir, &signer).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(storage::REGISTRY_FILE)).unwrap(),
+            old::REGISTRY
+        );
+        assert!(registry.counter > old::COUNTER.parse::<u64>().unwrap());
+        assert_eq!(verifier.load().unwrap().counter, registry.counter);
+        assert!(!dir.join("admin.phc").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

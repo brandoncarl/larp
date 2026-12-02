@@ -13,8 +13,8 @@ const MAX_BODY: usize = 16 * 1024;
 pub fn start() -> Result<(), String> {
     // The session keeps only the derived signing key, not the password.
     let session = admin::authenticate_existing()?;
-    Registry::load(session.signer()?)?;
-    admin::print_registry_age(session.signer()?);
+    Registry::load(session.signer())?;
+    admin::print_registry_age(session.signer());
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| "could not start dashboard")?;
     listener
         .set_nonblocking(true)
@@ -178,7 +178,7 @@ fn route(
     request: &Request,
     session: &admin::AdminSession,
 ) -> Result<(u16, &'static str, String), String> {
-    let signer = session.signer()?;
+    let signer = session.signer();
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/") => Ok((
             200,

@@ -27,6 +27,8 @@ pub const INVALID: &str = "LARP registry signature is invalid; it may have been 
 pub const ROLLBACK: &str = "LARP registry signature is older than one this server already accepted; possible rollback. Run 'larp admin' to review it";
 pub const ANCHOR_UNAVAILABLE: &str = "LARP could not read its registry signing key from 1Password; restart larp start and approve 1Password";
 pub const HIGH_WATER_MISSING: &str = "LARP's registry counter file (registry.counter) is missing or unreadable although the registry is signed; it may have been removed to hide a restored older registry. Run 'larp admin' to review the registry";
+pub const WRONG_PASSWORD: &str = "incorrect admin password. If you are sure it is right, signing.json may have been altered; see 'Registry signing' in the LARP README";
+pub const ANCHOR_UNREADABLE: &str = "signing.json, the local record of the registry signing key, is unreadable and may have been altered; see 'Registry signing' in the LARP README";
 pub const SETUP_REQUIRED: &str = "registry signing is not set up or does not match the admin password; run 'larp admin' to review and sign the registry";
 
 /// Stable audit/MCP error code for a registry verification failure.
@@ -49,8 +51,9 @@ struct SignatureFile {
 }
 
 /// Local pointer to the 1Password item holding the public key. The cached
-/// public key and salt let an admin derive and check the key offline; the
-/// server never trusts the cached key and reads 1Password instead.
+/// public key and salt are how an admin password is checked: the password
+/// must derive this public key. The server never trusts the cached key and
+/// reads 1Password instead.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Anchor {
@@ -174,7 +177,7 @@ impl RegistrySigner {
             .map_err(|_| "invalid LARP signing anchor")?;
         let key = derive(password, &salt)?;
         if public_key_text(&key.verifying_key()) != anchor.public_key {
-            return Err(SETUP_REQUIRED.into());
+            return Err(WRONG_PASSWORD.into());
         }
         Ok(Self { key, anchor })
     }
@@ -630,7 +633,7 @@ pub(crate) mod tests {
             RegistrySigner::unlock("wrong horse battery staple", anchor)
                 .err()
                 .unwrap(),
-            SETUP_REQUIRED
+            WRONG_PASSWORD
         );
         // A key from another password cannot satisfy the pinned server key.
         let attacker = super::tests::signer("attacker chosen password");

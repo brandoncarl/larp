@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub fn run(args: &[String], session: &AdminSession) -> Result<(), String> {
-    let signer = session.signer()?;
+    let signer = session.signer();
     let _writer = crate::storage::lock_registry()?;
     let mut registry = Registry::load(signer)?;
     let mut changed = false;

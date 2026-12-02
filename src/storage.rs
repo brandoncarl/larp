@@ -1,4 +1,4 @@
-//! Private local files for registry metadata, its signature, and the admin password verifier.
+//! Private local files for the registry, its signature, and its signing anchor.
 use rand_core::{OsRng, RngCore};
 use std::ffi::CStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -12,7 +12,8 @@ pub(crate) const REGISTRY_FILE: &str = "registry.json";
 pub(crate) const SIGNATURE_FILE: &str = "registry.sig";
 pub(crate) const ANCHOR_FILE: &str = "signing.json";
 pub(crate) const HIGH_WATER_FILE: &str = "registry.counter";
-const ADMIN_FILE: &str = "admin.phc";
+/// The password verifier of earlier versions; deleted on the next save.
+const RETIRED_ADMIN_FILE: &str = "admin.phc";
 const LOCK_FILE: &str = "registry.lock";
 const MAX_BYTES: usize = 1024 * 1024;
 
@@ -223,19 +224,16 @@ pub(crate) fn save_registry_signed_at(
     signature: &[u8],
 ) -> Result<(), String> {
     write_at(dir, REGISTRY_FILE, registry)?;
-    write_at(dir, SIGNATURE_FILE, signature)
+    write_at(dir, SIGNATURE_FILE, signature)?;
+    // Nothing reads it; removing a stale verifier is best effort.
+    let _ = fs::remove_file(dir.join(RETIRED_ADMIN_FILE));
+    Ok(())
 }
 pub fn load_anchor() -> Result<Option<Vec<u8>>, String> {
     read(ANCHOR_FILE)
 }
 pub fn save_anchor(bytes: &[u8]) -> Result<(), String> {
     write(ANCHOR_FILE, bytes)
-}
-pub fn load_admin() -> Result<Option<Vec<u8>>, String> {
-    read(ADMIN_FILE)
-}
-pub fn save_admin(bytes: &[u8]) -> Result<(), String> {
-    write(ADMIN_FILE, bytes)
 }
 
 pub fn config_dir() -> Result<PathBuf, String> {
