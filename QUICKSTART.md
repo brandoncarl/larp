@@ -2,7 +2,7 @@
 
 Install LARP root-owned at `/usr/local/bin/larp`: download the release archive for your Mac, unpack it, and run `sh install.sh` in that folder (or `sh scripts/install.sh` after `sh scripts/build-release.sh` in a source checkout). It asks for your `sudo` password only to copy the binary. LARP refuses to run from a user-writable location such as Homebrew's prefix, because an agent running as you could replace it; see [Install](README.md#install). If a user-writable directory such as `/opt/homebrew/bin` comes before `/usr/local/bin` on your `PATH`, run LARP as `/usr/local/bin/larp`.
 
-1. **Prepare 1Password.** Install and unlock the 1Password desktop app. In **Settings → Labs → MCP Server**, enable the local server; then open **Settings → Developer → Integrate with MCP clients**. Install the 1Password CLI too. Check that both `1password-mcp` and `op` are on your `PATH`, then run `larp auth`. LARP uses the MCP server for approval and `op read` to load vault references at startup. [1Password MCP setup](https://www.1password.dev/environments/mcp-server) · [1Password CLI](https://developer.1password.com/docs/cli/secrets-scripts)
+1. **Prepare 1Password.** Install and unlock the 1Password desktop app, install the 1Password CLI, and turn on the app's CLI integration. Check that `op` is on your `PATH`. LARP uses `op read` to load vault references at startup. [1Password CLI](https://developer.1password.com/docs/cli/secrets-scripts)
 
 2. **Create a vault and item.** In 1Password, make a vault for this project and put its API keys in an item named **Credentials**. Give each field the environment variable's name. Copy each field's `op://vault/item/field` reference; never copy its value into LARP.
 

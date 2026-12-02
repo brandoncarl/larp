@@ -39,7 +39,6 @@ fn text(topic: Option<&str>, context: Context) -> Result<&'static str, String> {
   larp dash                   Open the local permissions dashboard
   larp start [--timeout <seconds>]  Start the server (command timeout: 180 seconds)
   larp mcp                    Connect an MCP client
-  larp auth                   Check 1Password access
   larp help [topic]           Show help
 
 Run `larp admin`, then `help`, to see management commands.

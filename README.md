@@ -221,6 +221,4 @@ LARP reads secrets and its registry trust anchor with the 1Password CLI, `op`. B
 
 If `op` is missing, unsigned, altered, or signed by anyone else, LARP refuses and names the path it found. It does not search further along `PATH`, and no setting or environment variable turns the check off. Remove or fix the reported file, or put the 1Password CLI earlier on `PATH`, then restart. LARP keeps your environment for `op` (so `OP_*` settings still apply) but gives it only `/dev/null` for input and errors.
 
-`larp auth` checks 1Password approval without printing secret values.
-
 `secret remove <project> <name>` also removes every command environment binding to that secret in the same project and its client secret grants. It reports affected commands and preserves their other bindings, arguments, working directories, and command grants.
