@@ -165,7 +165,7 @@ impl Registry {
     }
 
     /// Load without verification, only to show an administrator what an
-    /// unsigned or unverifiable registry contains before adopting it.
+    /// unverifiable registry contains before signing it.
     pub fn load_unverified(dir: &Path) -> Result<Option<Self>, String> {
         let Some(mut bytes) = storage::read_at(dir, storage::REGISTRY_FILE)? else {
             return Ok(None);

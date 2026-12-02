@@ -135,18 +135,18 @@ enum AnchorStatus {
 
 #[derive(Debug, PartialEq, Eq)]
 enum RegistryState {
-    Absent,
+    /// No registry, or an empty one with no signing records: a fresh install.
+    Empty,
     Verified,
-    /// Saved by a LARP version without signing: there is no signature,
-    /// signing anchor, or counter file. The only ordinary upgrade case.
-    Unsigned,
     /// The registry or its signing records were changed or removed outside
-    /// LARP, or a password is being set over existing data.
+    /// LARP, or a password is being set over existing data. Every LARP save
+    /// signs, so a non-empty registry without a valid signature is always
+    /// this.
     Suspicious(Vec<String>),
 }
 
-/// Establish the 1Password anchor if needed and adopt an unsigned or
-/// unverifiable registry only after the administrator reviews it.
+/// Establish the 1Password anchor if needed and sign an unverifiable
+/// registry only after the administrator reviews it as possible tampering.
 fn ensure_signed(password: &str, fresh_password: bool) -> Result<RegistrySigner, String> {
     let _writer = storage::lock_registry()?;
     let dir = storage::config_dir()?;
@@ -181,38 +181,28 @@ fn ensure_signed(password: &str, fresh_password: bool) -> Result<RegistrySigner,
         }
     };
     let mut adopted = None;
-    if matches!(
-        state,
-        RegistryState::Unsigned | RegistryState::Suspicious(_)
-    ) {
+    if let RegistryState::Suspicious(reasons) = &state {
         // An absent registry can be Suspicious too (an existing anchor item);
         // only one that exists on disk is signed.
         let stored = Registry::load_unverified(&dir)?;
         let exists = stored.is_some();
         let registry = stored.unwrap_or_default();
-        if let RegistryState::Suspicious(reasons) = &state {
-            let mut lines =
-                vec!["WARNING: LARP's registry may have been edited outside LARP.".to_owned()];
-            lines.extend(reasons.iter().cloned());
-            lines.push(
-                "This is not the ordinary upgrade from an unsigned registry. Review every entry below; anything you did not add yourself may come from an agent.".into(),
-            );
-            crate::ui::warning(&lines);
-        }
+        let mut lines =
+            vec!["WARNING: LARP's registry may have been edited outside LARP.".to_owned()];
+        lines.extend(reasons.iter().cloned());
+        lines.push(
+            "Review every entry below; anything you did not add yourself may come from an agent."
+                .into(),
+        );
+        crate::ui::warning(&lines);
         if registry.is_empty() {
             println!("The registry is empty.");
         } else {
-            println!("{}", adoption_summary(&registry, &state));
+            println!("{}", adoption_summary(&registry));
         }
-        if let Some(phrase) = required_confirmation(&state, registry.is_empty()) {
-            let label = if phrase == TAMPER_PHRASE {
-                format!("To sign it anyway, type '{TAMPER_PHRASE}': ")
-            } else {
-                "Adopt and sign this registry? Type yes to continue: ".to_owned()
-            };
-            if !cli::confirm_typed(&label, phrase)? {
-                return Err("registry was not adopted; nothing was signed".into());
-            }
+        let label = format!("To sign it anyway, type '{TAMPER_PHRASE}': ");
+        if !cli::confirm_typed(&label, TAMPER_PHRASE)? {
+            return Err("registry was not signed; nothing was changed".into());
         }
         if exists {
             adopted = Some(registry);
@@ -228,15 +218,6 @@ fn ensure_signed(password: &str, fresh_password: bool) -> Result<RegistrySigner,
         crate::ui::success("Registry signed. Restart larp start to serve it.");
     }
     Ok(signer)
-}
-
-/// What the administrator must type before LARP signs a registry in `state`.
-fn required_confirmation(state: &RegistryState, empty: bool) -> Option<&'static str> {
-    match state {
-        RegistryState::Suspicious(_) => Some(TAMPER_PHRASE),
-        RegistryState::Unsigned if !empty => Some("yes"),
-        _ => None,
-    }
 }
 
 /// An existing signing key item in 1Password means this is not a first-time
@@ -265,7 +246,7 @@ fn registry_state(
     fresh_password: bool,
 ) -> Result<RegistryState, String> {
     let Some(bytes) = storage::read_at(dir, storage::REGISTRY_FILE)? else {
-        return Ok(RegistryState::Absent);
+        return Ok(RegistryState::Empty);
     };
     let signature = storage::read_at(dir, storage::SIGNATURE_FILE)?;
     let high_water = signing::high_water(dir);
@@ -307,6 +288,10 @@ fn registry_state(
                 reasons.push(
                     "registry.counter exists but registry.sig and signing.json are missing: this registry was signed before.".into(),
                 );
+            } else if !Registry::from_bytes(&bytes)?.is_empty() {
+                reasons.push(
+                    "registry.json is not signed, but LARP signs every save: it was written outside LARP.".into(),
+                );
             }
         }
     }
@@ -315,19 +300,14 @@ fn registry_state(
     } else if signature.is_some() {
         RegistryState::Verified
     } else {
-        RegistryState::Unsigned
+        RegistryState::Empty
     })
 }
 
 /// Everything signing would vouch for, by name: an agent's edit hides in
 /// counts but not in a full listing.
-fn adoption_summary(registry: &Registry, state: &RegistryState) -> String {
-    let mut lines = vec![match state {
-        RegistryState::Unsigned => {
-            "The registry is not signed yet. Review it before LARP signs and serves it.".to_owned()
-        }
-        _ => "Registry contents LARP would sign:".to_owned(),
-    }];
+fn adoption_summary(registry: &Registry) -> String {
+    let mut lines = vec!["Registry contents LARP would sign:".to_owned()];
     let join = |items: Vec<String>| {
         if items.is_empty() {
             "none".to_owned()
@@ -568,9 +548,8 @@ fn parse_repl_line(line: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adoption_summary, hash_password, parse_repl_line, registry_state, required_confirmation,
-        validate_new_password, verify, with_existing_anchor, AnchorStatus, RegistryState,
-        TAMPER_PHRASE,
+        adoption_summary, hash_password, parse_repl_line, registry_state, validate_new_password,
+        verify, with_existing_anchor, AnchorStatus, RegistryState,
     };
     use crate::registry::{Client, ClientIdentity, Project, RegisteredCommand, Registry};
     use crate::storage;
@@ -611,7 +590,7 @@ mod tests {
                 exec: BTreeSet::from(["demo".into(), "prod".into()]),
             },
         );
-        let summary = adoption_summary(&registry, &RegistryState::Suspicious(vec![]));
+        let summary = adoption_summary(&registry);
         for expected in [
             "project demo (exec cwd /work/demo)",
             "command deploy: make deploy [/usr/bin/make] in /work/demo/app",
@@ -653,20 +632,16 @@ mod tests {
     }
 
     #[test]
-    fn signature_without_anchor_is_tampering_not_an_upgrade() {
+    fn any_unverifiable_registry_is_tampering() {
         use storage::{HIGH_WATER_FILE, SIGNATURE_FILE};
         let signer = crate::signing::tests::signer(crate::signing::tests::PASSWORD);
         let usable = AnchorStatus::Usable(Box::new(crate::signing::tests::signer(
             crate::signing::tests::PASSWORD,
         )));
-        // Only a registry with no trace of signing is the ordinary upgrade.
-        assert_eq!(
-            state_in(&[], &AnchorStatus::Missing, false, &signer),
-            RegistryState::Unsigned
-        );
         for (files, anchor, fresh, expected) in [
+            (&[][..], &AnchorStatus::Missing, false, "not signed"),
             (
-                &[SIGNATURE_FILE][..],
+                &[SIGNATURE_FILE],
                 &AnchorStatus::Missing,
                 false,
                 "signing.json",
@@ -712,20 +687,15 @@ mod tests {
         let existing = found(
             r#"[{"id":"old1","title":"LARP registry signing key"},{"id":"x","title":"Other"}]"#,
         );
-        // A tampered registry with its signing records deleted looks like an
-        // ordinary upgrade, or a first run, until 1Password says otherwise.
-        for state in [RegistryState::Unsigned, RegistryState::Absent] {
-            let state = with_existing_anchor(state, "Private", &existing);
-            match &state {
-                RegistryState::Suspicious(reasons) => {
-                    assert!(reasons[0].contains("NOT a first-time setup"), "{reasons:?}");
-                    assert!(reasons[0].contains("old1"), "{reasons:?}");
-                    assert!(reasons[0].contains("'Private'"), "{reasons:?}");
-                }
-                other => panic!("{other:?}"),
+        // An empty registry with its signing records deleted looks like a
+        // first run until 1Password says otherwise.
+        match with_existing_anchor(RegistryState::Empty, "Private", &existing) {
+            RegistryState::Suspicious(reasons) => {
+                assert!(reasons[0].contains("NOT a first-time setup"), "{reasons:?}");
+                assert!(reasons[0].contains("old1"), "{reasons:?}");
+                assert!(reasons[0].contains("'Private'"), "{reasons:?}");
             }
-            assert_eq!(required_confirmation(&state, true), Some(TAMPER_PHRASE));
-            assert_eq!(required_confirmation(&state, false), Some(TAMPER_PHRASE));
+            other => panic!("{other:?}"),
         }
         let state = with_existing_anchor(
             RegistryState::Suspicious(vec!["earlier".into()]),
@@ -734,18 +704,32 @@ mod tests {
         );
         assert!(matches!(&state, RegistryState::Suspicious(reasons) if reasons.len() == 2));
 
-        // No existing item: a genuine first run or upgrade stays as it was.
+        // No existing item: a genuine first run stays as it was.
         let none = found(r#"[{"id":"x","title":"Other"}]"#);
         assert_eq!(
-            with_existing_anchor(RegistryState::Unsigned, "Private", &none),
-            RegistryState::Unsigned
+            with_existing_anchor(RegistryState::Empty, "Private", &none),
+            RegistryState::Empty
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn empty_unsigned_registry_is_a_fresh_install() {
+        let dir = storage::test_dir("admin-fresh");
         assert_eq!(
-            required_confirmation(&RegistryState::Unsigned, false),
-            Some("yes")
+            registry_state(&dir, &AnchorStatus::Missing, false).unwrap(),
+            RegistryState::Empty
         );
-        assert_eq!(required_confirmation(&RegistryState::Unsigned, true), None);
-        assert_eq!(required_confirmation(&RegistryState::Absent, true), None);
+        storage::write_at(
+            &dir,
+            storage::REGISTRY_FILE,
+            br#"{"version":1,"clients":{},"projects":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            registry_state(&dir, &AnchorStatus::Missing, false).unwrap(),
+            RegistryState::Empty
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
