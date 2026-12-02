@@ -42,7 +42,9 @@ fn text(topic: Option<&str>, context: Context) -> Result<&'static str, String> {
   larp auth                   Check 1Password access
   larp help [topic]           Show help
 
-Run `larp admin`, then `help`, to see management commands."#,
+Run `larp admin`, then `help`, to see management commands.
+Install root-owned at /usr/local/bin/larp with `sh install.sh` from the release
+archive; LARP refuses to run admin, dash, start, or management commands elsewhere."#,
         None => r#"Admin commands
 
 list                                                        Show clients and projects

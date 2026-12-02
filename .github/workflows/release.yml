@@ -47,9 +47,11 @@ jobs:
           set -euo pipefail
           mkdir -p dist/package
           install -m 0755 target/release/larp dist/package/larp
+          install -m 0644 scripts/install.sh dist/package/install.sh
           cp README.md QUICKSTART.md LICENSE dist/package/
+          sh -n dist/package/install.sh
           tar -czf "dist/larp-${GITHUB_REF_NAME}-darwin-${{ matrix.arch }}.tar.gz" \
-            -C dist/package larp README.md QUICKSTART.md LICENSE
+            -C dist/package larp install.sh README.md QUICKSTART.md LICENSE
       - uses: actions/upload-artifact@v4
         with:
           name: larp-darwin-${{ matrix.arch }}

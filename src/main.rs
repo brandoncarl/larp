@@ -5,6 +5,7 @@ mod dashboard;
 mod env_file;
 mod help;
 mod identity;
+mod install;
 mod limits;
 mod line_editor;
 mod redaction;
@@ -78,13 +79,15 @@ fn run() -> Result<(), String> {
     }
 }
 
-/// Keep secrets and derived keys out of core dumps and refuse debugger
+/// Refuse to run from a binary the user (and so an agent) could replace, then
+/// keep secrets and derived keys out of core dumps and refuse debugger
 /// attachment. Called before every command that takes the admin password or
 /// handles secrets. Release builds only, so tests and local debugging still
 /// work. The hardened-runtime code signature (see the release workflow) is
 /// what blocks `task_for_pid` from other same-user processes.
 #[cfg(not(debug_assertions))]
 fn harden_process() -> Result<(), String> {
+    install::require_root_owned()?;
     let limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,

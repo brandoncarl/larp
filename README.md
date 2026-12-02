@@ -4,7 +4,22 @@ LARP is a local Rust action runner for commands that need 1Password secrets. An 
 
 For a short setup walkthrough, see [QUICKSTART.md](QUICKSTART.md).
 
-Install the macOS binary with `brew install brandoncarl/tap/larp`. Homebrew installs a prebuilt archive for Apple Silicon or Intel; users do not need Rust or LLVM. See the [Homebrew release guide](packaging/homebrew/README.md) for publishing.
+## Install
+
+LARP must be installed where only root can change it: `/usr/local/bin/larp`, owned by root, mode `0755`, in directories that are root-owned and not writable by group or others all the way up to `/`. An agent running as your macOS user can replace any file you can write, so a user-writable `larp` could capture your admin password or every secret. Release builds of `larp admin`, `larp start`, `larp dash`, and the standalone management commands refuse to run from anywhere else and name the path that is wrong; `larp help`, `larp --version`, and the `larp mcp` bridge still run.
+
+Download the archive for your Mac (`arm64` or `x86_64`) from the GitHub release, check it against the release's `SHA256SUMS`, unpack it, and in the unpacked folder run:
+
+```sh
+sh install.sh
+```
+
+From a source checkout, run `sh scripts/build-release.sh`, then `sh scripts/install.sh`. The script shows the binary's path, version, SHA-256, and destination, asks you to type `yes`, uses `sudo` only to copy it into place as `root:wheel` `0755`, and then checks the owner, mode, every directory above it, and the code signature. `sh install.sh --check` repeats those checks; `sh install.sh --dry-run` shows what would run as root without installing. **To update**, run the script again with the new binary, then restart `larp start` and reconnect MCP clients.
+
+- Point MCP clients at `/usr/local/bin/larp`. Run LARP as `/usr/local/bin/larp` too, or make sure no user-writable directory such as `/opt/homebrew/bin` or `~/.local/bin` comes before `/usr/local/bin` on your `PATH`: the check protects the installed file, not your shell's lookup of `larp`.
+- The binary is ad hoc signed with the hardened runtime, not signed with a Developer ID. The script keeps a release binary's signature and signs a local build the same way.
+- Passwordless `sudo` (`NOPASSWD`) for your user defeats this: an agent could use `sudo` itself to replace the binary.
+- Homebrew is not supported: its prefix is user-writable, so a Homebrew-installed `larp` refuses to run. If Homebrew owns `/usr/local/bin` (older Intel setups), the script stops before copying and names the directory.
 
 ## Start
 
@@ -30,11 +45,11 @@ Start the server in another terminal and approve 1Password access:
 larp start
 ```
 
-Configure Codex to launch the bridge using the absolute path reported by `command -v larp`:
+Configure Codex to launch the bridge from the root-owned install:
 
 ```toml
 [mcp_servers.larp]
-command = "/absolute/path/to/larp"
+command = "/usr/local/bin/larp"
 args = ["mcp"]
 ```
 
@@ -122,7 +137,7 @@ An `exec` grant plus a secret grant permits arbitrary code to use that secret. G
 
 ## Instructions for Claude and other agents
 
-Configure the agent to launch `/absolute/path/to/larp mcp` as a local stdio MCP server, using the absolute binary path reported by `command -v larp`. Keep `larp start` running separately in an interactive terminal. Give the agent these instructions:
+Configure the agent to launch `/usr/local/bin/larp mcp` as a local stdio MCP server (see [Install](#install)). Keep `larp start` running separately in an interactive terminal. Give the agent these instructions:
 
 > Use LARP for commands that need credentials. Call `commands` first to discover permitted projects, saved commands, exec access, and secret names. If LARP says this client is not registered, call `register` once with a proposed name such as `claude`, and tell me to approve it in the `larp start` terminal. Registration grants no permissions; ask me to grant the required access in `larp dash`, then call `commands` again. Prefer `command` for saved commands. Use `exec` only when the project has an exec grant, with executable and arguments as an array. If needed, pass an absolute reference-only `.env.op` path as `env`; never request or print secret values. Do not bypass denied access or repeat declined registration requests. If a command's outcome is unknown, ask me before retrying.
 
@@ -188,7 +203,7 @@ LARP stores its configuration in `~/.madscience/larp/`: the registry in `registr
 
 MCP captures stdout and stderr and returns them after the command ends, with exit code, timeout, and truncation status. Each stream is limited to 64 KiB; commands time out after 180 seconds by default. Set the per-command limit with `larp start --timeout 600` (seconds, positive whole number). Direct `exec` calls to the `op` executable are rejected; scripts and shell commands can still invoke it. LARP replaces loaded secret values and common Base64, hex, URL, and JSON encodings in returned logs with `REDACTED`. Partial values, hashes, and custom transformations can still leak. Commands run as your macOS user and are not sandboxed. Each command runs in its own process group. When the command exits, times out, or fails, LARP kills that whole group, so a process the command started in the background does not keep running with its secrets. A descendant that calls `setsid` (or otherwise leaves the group, as daemons do) is not reached and keeps running. LARP snapshots the `PATH` of `larp start` and passes it to child processes, followed by the project's `node_modules/.bin`. MCP callers cannot override it. The launched executable's directory comes first so its scripts can find it. A file in `node_modules/.bin` can never shadow a tool on `PATH`, either when LARP resolves an `exec` or unpinned command or when a child looks up a nested tool.
 
-Release builds of `larp start`, `larp admin`, `larp dash`, and standalone management commands disable core dumps and deny debugger attachment (`PT_DENY_ATTACH`). Release binaries are ad hoc signed with the hardened runtime, which blocks other processes running as your user from reading LARP's memory. A local `cargo build` is not hardened.
+Release builds of `larp start`, `larp admin`, `larp dash`, and standalone management commands refuse to run unless installed root-owned (see [Install](#install)), disable core dumps, and deny debugger attachment (`PT_DENY_ATTACH`). Release binaries are ad hoc signed with the hardened runtime, which blocks other processes running as your user from reading LARP's memory. A local `cargo build` is not hardened.
 
 The private socket is `/private/tmp/larp-<user ID>/mcp.sock`. LARP checks its peer user and PID and resolves the bridge's parent from macOS. Signed client registrations use a captured code-signing requirement; unsigned and older registrations are explicitly **path-only**. Use `client update` on an older signed client to capture its signature. MCP `clientInfo` is not used as identity.
 

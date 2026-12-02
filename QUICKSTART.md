@@ -1,6 +1,6 @@
 # LARP quick start
 
-Install with `brew install brandoncarl/tap/larp`. Homebrew downloads a prebuilt macOS binary; Rust and LLVM are not needed on your machine.
+Install LARP root-owned at `/usr/local/bin/larp`: download the release archive for your Mac, unpack it, and run `sh install.sh` in that folder (or `sh scripts/install.sh` after `sh scripts/build-release.sh` in a source checkout). It asks for your `sudo` password only to copy the binary. LARP refuses to run from a user-writable location such as Homebrew's prefix, because an agent running as you could replace it; see [Install](README.md#install). If a user-writable directory such as `/opt/homebrew/bin` comes before `/usr/local/bin` on your `PATH`, run LARP as `/usr/local/bin/larp`.
 
 1. **Prepare 1Password.** Install and unlock the 1Password desktop app. In **Settings → Labs → MCP Server**, enable the local server; then open **Settings → Developer → Integrate with MCP clients**. Install the 1Password CLI too. Check that both `1password-mcp` and `op` are on your `PATH`, then run `larp auth`. LARP uses the MCP server for approval and `op read` to load vault references at startup. [1Password MCP setup](https://www.1password.dev/environments/mcp-server) · [1Password CLI](https://developer.1password.com/docs/cli/secrets-scripts)
 
@@ -32,11 +32,11 @@ Install with `brew install brandoncarl/tap/larp`. Homebrew downloads a prebuilt 
 
 5. **Connect to secrets.** Run `larp start` in a terminal. Approve the 1Password CLI request and wait for **LARP ready**. LARP reads the registry signing key and your secrets; it will not serve a registry that was edited outside LARP. Restart it after changing the admin password. Keep this terminal open. LARP loads the registered values into memory; an unreadable reference stops startup and names the project and secret that need attention.
 
-6. **Connect the MCP client.** Configure your client to launch the absolute path to `larp mcp`. For Codex:
+6. **Connect the MCP client.** Configure your client to launch `/usr/local/bin/larp mcp`. For Codex:
 
    ```toml
    [mcp_servers.larp]
-   command = "/absolute/path/to/larp"
+   command = "/usr/local/bin/larp"
    args = ["mcp"]
    ```
 
@@ -53,7 +53,7 @@ Install with `brew install brandoncarl/tap/larp`. Homebrew downloads a prebuilt 
    }
    ```
 
-   Replace `/usr/local/bin/larp` with your installed LARP path if different. Keep any other entries already in `mcpServers`. Start `larp start` separately, then connect Cascade. If Cascade is not registered, the `larp start` terminal shows its executable path; add it as a client and grant it the project permissions it needs.
+   Keep any other entries already in `mcpServers`. Start `larp start` separately, then connect Cascade. If Cascade is not registered, the `larp start` terminal shows its executable path; add it as a client and grant it the project permissions it needs.
 
 7. **Test without exposing values.** Ask the client to call `commands(project="demo")`, then `command(project="demo", name="check")`. LARP injects the command's saved bindings from memory and returns redacted output. The client does not need separate secret grants. Replace `pwd` with a useful project command once the connection works. Caller-supplied `env` remains available for clients with separate secret grants.
 

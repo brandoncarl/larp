@@ -1,5 +1,7 @@
 # Homebrew release
 
+> **Unsupported.** Homebrew's prefix (`/opt/homebrew` on Apple Silicon) is owned by the user, so an agent running as that user could replace the installed `larp`. Release builds refuse to run from a user-writable location; install with `sh install.sh` instead (see [Install](../../README.md#install)). These steps and `scripts/render-homebrew-formula.sh` are kept only for reference.
+
 The public [brandoncarl/homebrew-tap](https://github.com/brandoncarl/homebrew-tap) installs prebuilt LARP archives. It does not build Rust code on the user's machine or install Rust or LLVM.
 
 1. Commit and push the source release, then push the matching `v0.1.8` tag. The [release workflow](../../.github/workflows/release.yml) builds and tests native arm64 and Intel binaries on separate macOS runners and publishes both archives with `SHA256SUMS` on the GitHub Release. Do not move a published tag.
