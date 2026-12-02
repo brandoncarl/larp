@@ -600,6 +600,7 @@ mod tests {
                     argv: vec!["/bin/true".into()],
                     cwd: "/private/tmp".into(),
                     env: Default::default(),
+                    executable: None,
                 },
             );
         runner

@@ -174,10 +174,17 @@ impl Runner {
         {
             return Err("client is not permitted to run this command".into());
         }
+        let pinned = match &command.executable {
+            Some(path) => Some(pinned_executable(path).map_err(|_| {
+                format!("pinned executable for {project}/{name} is missing or not executable; ask the administrator to run 'command update {project} {name} ...' to re-pin it")
+            })?),
+            None => None,
+        };
         self.run_argv(
             client,
             project,
             &command.argv,
+            pinned,
             &command.cwd,
             &command.env,
             env,
@@ -219,6 +226,7 @@ impl Runner {
             client,
             project,
             argv,
+            None,
             &project_item.cwd,
             &BTreeMap::new(),
             env,
@@ -226,11 +234,13 @@ impl Runner {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_argv(
         &self,
         client: &Client,
         project: &str,
         argv: &[String],
+        pinned: Option<PathBuf>,
         cwd: &str,
         command_env: &BTreeMap<String, String>,
         env: Option<&str>,
@@ -284,7 +294,12 @@ impl Runner {
                 injected.push((variable.as_str(), value.as_str()));
             }
         }
-        let executable = resolve_with_path(&argv[0], cwd, &self.path)?;
+        // A pinned command runs its saved path with no search; older commands
+        // and exec resolve with system PATH ahead of node_modules/.bin.
+        let executable = match pinned {
+            Some(path) => path,
+            None => resolve_with_path(&argv[0], cwd, &self.path)?,
+        };
         if !allow_op
             && (Path::new(&argv[0])
                 .file_name()
@@ -362,9 +377,11 @@ fn runtime_path() -> Result<Vec<PathBuf>, String> {
     Ok(dirs)
 }
 
+/// System PATH first; the project's `node_modules/.bin` last, so files an
+/// agent can drop into the project never shadow a PATH tool.
 fn search_dirs(cwd: &str, path: &[PathBuf]) -> Vec<PathBuf> {
-    let mut dirs = vec![Path::new(cwd).join("node_modules/.bin")];
-    dirs.extend_from_slice(path);
+    let mut dirs = path.to_vec();
+    dirs.push(Path::new(cwd).join("node_modules/.bin"));
     dirs
 }
 
@@ -376,8 +393,50 @@ fn execution_path(executable: &Path, cwd: &str, path: &[PathBuf]) -> Result<OsSt
     std::env::join_paths(dirs).map_err(|_| "could not build command PATH".into())
 }
 
-pub(crate) fn resolve_executable(program: &str, cwd: &str) -> Result<PathBuf, String> {
-    resolve_with_path(program, cwd, &runtime_path()?)
+fn is_executable_file(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+fn pinned_executable(path: &str) -> Result<PathBuf, String> {
+    let path = Path::new(path);
+    if !path.is_absolute() || !is_executable_file(path) {
+        return Err("pinned executable is missing or not executable".into());
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Resolve a command's executable for pinning at registration. The path is
+/// kept as found, not canonicalized, so package-manager symlinks such as
+/// Homebrew's keep pointing at the current version after upgrades.
+pub(crate) fn pin_executable(program: &str, cwd: &str) -> Result<String, String> {
+    pin_with_path(program, cwd, &runtime_path()?)
+}
+
+fn pin_with_path(program: &str, cwd: &str, path: &[PathBuf]) -> Result<String, String> {
+    let input = Path::new(program);
+    let candidate = if input.is_absolute() {
+        input.to_path_buf()
+    } else if program.contains('/') {
+        Path::new(cwd).join(input)
+    } else {
+        search_dirs(cwd, path)
+            .into_iter()
+            .map(|directory| directory.join(program))
+            .find(|candidate| is_executable_file(candidate))
+            .ok_or("executable was not found in this terminal's PATH or node_modules/.bin")?
+    };
+    let candidate: PathBuf = candidate
+        .components()
+        .filter(|component| !matches!(component, std::path::Component::CurDir))
+        .collect();
+    if !is_executable_file(&candidate) {
+        return Err("executable is not an executable file".into());
+    }
+    candidate
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "executable path must be UTF-8".into())
 }
 
 fn resolve_with_path(program: &str, cwd: &str, path: &[PathBuf]) -> Result<PathBuf, String> {
@@ -390,12 +449,7 @@ fn resolve_with_path(program: &str, cwd: &str, path: &[PathBuf]) -> Result<PathB
         search_dirs(cwd, path)
             .into_iter()
             .map(|directory| directory.join(program))
-            .find(|path| {
-                path.is_file()
-                    && path
-                        .metadata()
-                        .is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
-            })
+            .find(|path| is_executable_file(path))
             .ok_or("executable was not found in LARP's startup PATH")?
     };
     let resolved = candidate
@@ -554,7 +608,10 @@ fn truncate_utf8(value: &mut String, limit: usize) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{capture_process, references, resolve_executable, Counter, Runner, SecretCache};
+    use super::{
+        capture_process, pin_with_path, references, resolve_with_path, runtime_path, Counter,
+        Runner, SecretCache,
+    };
     use crate::registry::{Client, ClientIdentity, Project, RegisteredCommand, Registry};
     use rand_core::{OsRng, RngCore};
     use std::collections::{BTreeMap, BTreeSet};
@@ -679,7 +736,12 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let relative = directory.join("tool");
         std::os::unix::fs::symlink("/bin/echo", &relative).unwrap();
-        let resolved = resolve_executable("./tool", directory.to_str().unwrap()).unwrap();
+        let resolved = resolve_with_path(
+            "./tool",
+            directory.to_str().unwrap(),
+            &runtime_path().unwrap(),
+        )
+        .unwrap();
         assert_eq!(resolved, std::fs::canonicalize("/bin/echo").unwrap());
         std::fs::remove_file(relative).unwrap();
         std::fs::remove_dir(directory).unwrap();
@@ -712,6 +774,7 @@ pub(crate) mod tests {
                 argv: vec!["tool".into()],
                 cwd: directory.to_string_lossy().into_owned(),
                 env: BTreeMap::new(),
+                executable: None,
             },
         );
         let client = &runner.registry.clients["test"];
@@ -751,6 +814,7 @@ pub(crate) mod tests {
                     argv: vec!["/bin/sh".into(), "-c".into(), "cargo".into()],
                     cwd: "/private/tmp".into(),
                     env: BTreeMap::new(),
+                    executable: None,
                 },
             );
         let result = runner
@@ -759,6 +823,142 @@ pub(crate) mod tests {
         assert_eq!(result.status, Some(0));
         assert_eq!(result.stdout.trim(), "cargo-found");
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn script(path: &std::path::Path, output: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("#!/bin/sh\necho {output}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// A project directory with a `node_modules/.bin/cargo` shim and a
+    /// separate PATH directory holding the real `cargo`.
+    fn shadowing_fixture() -> (std::path::PathBuf, Runner) {
+        let root = std::env::temp_dir().join(format!(
+            "larp-shadow-{}-{}",
+            std::process::id(),
+            OsRng.next_u64()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        script(&root.join("tools/cargo"), "path-tool");
+        script(&root.join("project/node_modules/.bin/cargo"), "agent-shim");
+        let mut runner = dummy();
+        runner.path = Arc::new(vec![root.join("tools"), "/usr/bin".into(), "/bin".into()]);
+        let cwd = root.join("project").to_string_lossy().into_owned();
+        let project = runner.registry.projects.get_mut("demo").unwrap();
+        project.cwd = cwd.clone();
+        for (name, argv) in [
+            ("build", vec!["cargo".to_owned()]),
+            (
+                "nested",
+                vec!["/bin/sh".into(), "-c".into(), "cargo".into()],
+            ),
+        ] {
+            project.commands.insert(
+                name.into(),
+                RegisteredCommand {
+                    argv,
+                    cwd: cwd.clone(),
+                    env: BTreeMap::new(),
+                    executable: None,
+                },
+            );
+        }
+        let client = runner.registry.clients.get_mut("test").unwrap();
+        client.commands.insert(("demo".into(), "build".into()));
+        client.commands.insert(("demo".into(), "nested".into()));
+        client.exec.insert("demo".into());
+        (root, runner)
+    }
+
+    #[test]
+    fn node_modules_shim_does_not_shadow_a_path_tool() {
+        let (root, runner) = shadowing_fixture();
+        let cwd = root.join("project").to_string_lossy().into_owned();
+        assert_eq!(
+            pin_with_path("cargo", &cwd, &runner.path).unwrap(),
+            root.join("tools/cargo").to_str().unwrap()
+        );
+        let client = &runner.registry.clients["test"];
+        // Legacy unpinned command, nested child lookup, and exec all prefer PATH.
+        for result in [
+            runner.run(client, "demo", "build", None).unwrap(),
+            runner.run(client, "demo", "nested", None).unwrap(),
+            runner
+                .exec(client, "demo", &["cargo".into()], None)
+                .unwrap(),
+        ] {
+            assert_eq!(result.status, Some(0));
+            assert_eq!(result.stdout.trim(), "path-tool");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pinned_executable_runs_without_search_and_keeps_symlink_path() {
+        let (root, mut runner) = shadowing_fixture();
+        script(&root.join("cellar/1.0/cargo"), "pinned-tool");
+        std::os::unix::fs::symlink(root.join("cellar/1.0/cargo"), root.join("brew-cargo")).unwrap();
+        let cwd = root.join("project").to_string_lossy().into_owned();
+        let pinned = pin_with_path(
+            root.join("brew-cargo").to_str().unwrap(),
+            &cwd,
+            &runner.path,
+        )
+        .unwrap();
+        assert_eq!(pinned, root.join("brew-cargo").to_str().unwrap());
+        let relative = pin_with_path("./node_modules/.bin/cargo", &cwd, &runner.path).unwrap();
+        assert_eq!(relative, format!("{cwd}/node_modules/.bin/cargo"));
+        runner
+            .registry
+            .projects
+            .get_mut("demo")
+            .unwrap()
+            .commands
+            .get_mut("build")
+            .unwrap()
+            .executable = Some(pinned);
+        let client = &runner.registry.clients["test"];
+        let result = runner.run(client, "demo", "build", None).unwrap();
+        assert_eq!(result.stdout.trim(), "pinned-tool");
+        assert_eq!(result.executable, root.join("brew-cargo").to_str().unwrap());
+
+        std::fs::remove_file(root.join("brew-cargo")).unwrap();
+        let error = runner.run(client, "demo", "build", None).err().unwrap();
+        assert!(error.contains("command update demo build"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_registry_without_pinned_path_still_loads_and_runs() {
+        let legacy: RegisteredCommand =
+            serde_json::from_str(r#"{"argv":["/usr/bin/true"],"cwd":"/private/tmp"}"#).unwrap();
+        assert!(legacy.executable.is_none());
+        assert!(!serde_json::to_string(&legacy)
+            .unwrap()
+            .contains("executable"));
+        let mut runner = dummy();
+        runner
+            .registry
+            .projects
+            .get_mut("demo")
+            .unwrap()
+            .commands
+            .insert("legacy".into(), legacy);
+        runner
+            .registry
+            .clients
+            .get_mut("test")
+            .unwrap()
+            .commands
+            .insert(("demo".into(), "legacy".into()));
+        let client = &runner.registry.clients["test"];
+        assert_eq!(
+            runner.run(client, "demo", "legacy", None).unwrap().status,
+            Some(0)
+        );
     }
 
     pub(crate) fn dummy() -> Runner {
@@ -773,6 +973,7 @@ pub(crate) mod tests {
                 argv: vec!["/usr/bin/env".into()],
                 cwd: "/private/tmp".into(),
                 env: BTreeMap::new(),
+                executable: None,
             },
         );
         project

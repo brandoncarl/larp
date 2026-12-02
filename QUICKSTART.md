@@ -26,7 +26,7 @@ Install with `brew install brandoncarl/tap/larp`. Homebrew downloads a prebuilt 
    exit
    ```
 
-   At the `client add` prompts, enter `codex` and the absolute path to Codex's executable. For a relative reference-file path, confirm the absolute path LARP displays. `command env` binds registered secrets to `check`; its command grant permits use of those bindings without granting the client direct secret access.
+   `command add` prints the absolute executable path it pinned (for example `/bin/pwd`). At the `client add` prompts, enter `codex` and the absolute path to Codex's executable. For a relative reference-file path, confirm the absolute path LARP displays. `command env` binds registered secrets to `check`; its command grant permits use of those bindings without granting the client direct secret access.
 
    If you do not know the client's executable path, start LARP and connect the client once. The `larp start` terminal shows the path for an unregistered caller and a `client add` command to copy into the admin console. The MCP caller sees only an authorization error.
 
@@ -61,4 +61,4 @@ If LARP is stopped, the MCP connection stays open and tool calls return a retrya
 
 An `exec` grant is separate and allows arbitrary commands in the project. Add it only if that client needs it: `permission add codex exec demo`.
 
-Upgrading from LARP 0.1.8 or earlier? Configuration moves from `~/.config/larp` to `~/.madscience/larp` automatically.
+Upgrading from LARP 0.1.8 or earlier? Configuration moves from `~/.config/larp` to `~/.madscience/larp` automatically. Run `command update` for each saved command shown as `UNPINNED` in `command list` to pin its executable.

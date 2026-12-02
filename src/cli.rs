@@ -135,13 +135,21 @@ pub fn run(args: &[String], _: &AdminSession) -> Result<(), String> {
             if relative {
                 confirm_command_cwd(&cwd)?;
             }
-            crate::runner::resolve_executable(&argv[0], &cwd)?;
+            let executable = crate::runner::pin_executable(&argv[0], &cwd)?;
+            println!("Pinned executable: {executable}");
             let env = existing
                 .map(|command| command.env.clone())
                 .unwrap_or_default();
             let item = project_mut(&mut registry, project)?;
-            item.commands
-                .insert(name.to_string(), RegisteredCommand { argv, cwd, env });
+            item.commands.insert(
+                name.to_string(),
+                RegisteredCommand {
+                    argv,
+                    cwd,
+                    env,
+                    executable: Some(executable),
+                },
+            );
             changed = true;
         }
         ["command", "env", project, name, "--clear"] => {
@@ -202,10 +210,19 @@ pub fn run(args: &[String], _: &AdminSession) -> Result<(), String> {
             }
             for (name, command) in commands {
                 println!(
-                    "{name}\t{}\t{}\t{}",
+                    "{name}\t{}\t{}\t{}\t{}",
                     command.cwd,
                     shlex::try_join(command.argv.iter().map(String::as_str)).unwrap_or_default(),
-                    command.env.keys().cloned().collect::<Vec<_>>().join(",")
+                    command.env.keys().cloned().collect::<Vec<_>>().join(","),
+                    command.executable.as_deref().unwrap_or("UNPINNED")
+                );
+            }
+            if commands
+                .values()
+                .any(|command| command.executable.is_none())
+            {
+                println!(
+                    "UNPINNED commands resolve their executable at each run. Re-run 'command update' to pin them."
                 );
             }
         }
@@ -948,6 +965,7 @@ mod tests {
                     argv: vec!["/usr/bin/true".into()],
                     cwd: "/tmp".into(),
                     env: BTreeMap::from([("REMOVED".into(), "REMOVED".into())]),
+                    executable: None,
                 },
             );
         }

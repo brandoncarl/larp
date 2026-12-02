@@ -111,6 +111,8 @@ Option+Left/Right moves by word; Up/Down browses history."#,
   command list <project>
   command remove <project> <name>
 Relative --cwd and reference-file paths are confirmed before saving.
+Add and update pin the executable's absolute path; runs use it without searching.
+Lookup uses this terminal's PATH first and the project's node_modules/.bin last.
 Command env changes only secret bindings; its clients need only the command grant."#,
         Some("secret") => r#"Register 1Password references, not secret values.
   secret add <project> <name> <op://vault/item/field>
@@ -191,11 +193,11 @@ pub(crate) fn print_action(topic: &str, action: &str) -> Result<(), String> {
         ("project", "refresh") => "project refresh <name>\nReload saved project import files and command environment files. Preserve manually registered secrets.",
         ("project", "remove") => "project remove <name>\nRemove the project and its client grants.",
         ("project", "list") => "project list\nShow projects and their exec working directories.",
-        ("command", "add") => "command add <project> <name> \"<command and arguments>\" [--cwd <directory>]\nSave a command. Relative --cwd paths are confirmed.",
-        ("command", "update") => "command update <project> <name> \"<command and arguments>\" [--cwd <directory>]\nReplace a saved command and keep its grants and secret bindings. Without --cwd, keep its cwd.",
+        ("command", "add") => "command add <project> <name> \"<command and arguments>\" [--cwd <directory>]\nSave a command and pin its executable's absolute path (PATH first, node_modules/.bin last). Relative --cwd paths are confirmed.",
+        ("command", "update") => "command update <project> <name> \"<command and arguments>\" [--cwd <directory>]\nReplace a saved command and keep its grants and secret bindings. Re-pins the executable path. Without --cwd, keep its cwd.",
         ("command", "env") => "command env <project> <name> <reference-file> [<reference-file> ...] | --clear\nBind registered secrets from one or more reference files without changing argv or cwd. Relative paths are confirmed; --clear removes bindings.",
         ("command", "remove") => "command remove <project> <name>\nRemove a fixed command and related grants.",
-        ("command", "list") => "command list <project>\nShow fixed commands, working directories, and bound secret variable names.",
+        ("command", "list") => "command list <project>\nShow fixed commands, working directories, bound secret variable names, and pinned executables. UNPINNED commands were saved before pinning; run command update to pin them.",
         ("secret", "add") => "secret add <project> <name> <op://vault/item/field>\nRegister a 1Password reference, not its value.",
         ("secret", "import") => "secret import <project> <file> [--adopt-existing]\nRegister NAME=op://... entries. Relative paths are resolved from the current directory and confirmed before reading. Validate the whole file first, skip identical entries, then resolve conflicts with Yes, No, or Abort before saving anything. Save the file path for project refresh. Use --adopt-existing to explicitly let refresh manage matching pre-existing entries.",
         ("secret", "remove") => "secret remove <project> <name>\nRemove a reference and its grants.",

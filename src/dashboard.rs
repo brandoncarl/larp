@@ -312,6 +312,7 @@ mod tests {
                 argv: vec!["true".into()],
                 cwd: "/tmp".into(),
                 env: std::collections::BTreeMap::from([("TOKEN".into(), "TOKEN".into())]),
+                executable: None,
             },
         );
         registry.projects.insert("demo".into(), project);

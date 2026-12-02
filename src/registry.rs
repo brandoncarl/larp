@@ -82,6 +82,10 @@ pub struct RegisteredCommand {
     pub cwd: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Absolute executable path resolved at `command add`/`update`, as found
+    /// on PATH (not canonicalized). Commands saved before pinning omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
 }
 
 impl Registry {
@@ -349,6 +353,7 @@ mod tests {
                             ("TOKEN".into(), "token".into()),
                             ("KEEP".into(), "keep".into()),
                         ]),
+                        executable: None,
                     },
                 );
             }
@@ -419,6 +424,7 @@ mod tests {
                 argv: vec!["/bin/echo".into(), "ok".into()],
                 cwd: "/tmp/example".into(),
                 env: Default::default(),
+                executable: None,
             },
         );
         project
