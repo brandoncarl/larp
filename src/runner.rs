@@ -519,32 +519,27 @@ fn capture_process(
     let mut stdout = PipeCapture::new(child.stdout.take().ok_or("command stdout unavailable")?)?;
     let mut stderr = PipeCapture::new(child.stderr.take().ok_or("command stderr unavailable")?)?;
     let deadline = Instant::now() + timeout;
-    let mut status = None;
+    let mut exited = false;
     let mut timed_out = false;
     let mut drain_deadline = None;
     loop {
-        if status.is_none() {
-            if let Some(done) = child.try_wait().map_err(|_| "could not wait for command")? {
-                status = Some(done.code());
+        if !exited {
+            if exited_unreaped(child.id() as libc::pid_t)? {
+                exited = true;
                 drain_deadline = Some(Instant::now() + Duration::from_millis(500));
-            } else if Instant::now() >= deadline {
+            } else if !timed_out && Instant::now() >= deadline {
                 if owns_process_group {
                     unsafe {
                         libc::kill(-(child.id() as i32), libc::SIGKILL);
                     }
                 }
                 let _ = child.kill();
-                let done = child
-                    .wait()
-                    .map_err(|_| "could not stop timed-out command")?;
-                status = Some(done.code());
                 timed_out = true;
-                drain_deadline = Some(Instant::now() + Duration::from_millis(500));
             }
         }
         stdout.drain(limit)?;
         stderr.drain(limit)?;
-        if status.is_some()
+        if exited
             && (!stdout.open && !stderr.open
                 || drain_deadline.is_some_and(|end| Instant::now() >= end))
         {
@@ -584,14 +579,48 @@ fn capture_process(
             return Err("could not poll command output".into());
         }
     }
+    // The direct child is an unreaped zombie here, so its PID, which is also
+    // the process group ID, cannot have been reused: kill the whole group
+    // (backgrounded grandchildren holding secrets in their environment)
+    // before reaping. Reaping first would free the PID and a new, unrelated
+    // group leader could take it. A descendant that called setsid has left
+    // the group and is not reached.
+    if owns_process_group {
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+    }
+    let status = child.wait().map_err(|_| "could not wait for command")?;
     Ok((
-        status.unwrap_or(None),
+        status.code(),
         timed_out,
         stdout.bytes,
         stderr.bytes,
         stdout.truncated,
         stderr.truncated,
     ))
+}
+
+/// Whether the child has exited, without reaping it (`WNOWAIT`), so its PID
+/// and process group ID stay reserved until `capture_process` is done.
+fn exited_unreaped(pid: libc::pid_t) -> Result<bool, String> {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return Ok(info.si_pid == pid);
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return Err("could not wait for command".into());
+        }
+    }
 }
 
 fn truncate_utf8(value: &mut String, limit: usize) -> bool {
@@ -633,6 +662,49 @@ pub(crate) mod tests {
             capture_process(&mut child, 1024, Duration::from_secs(3), false).unwrap();
         assert!(!timed_out);
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn normal_exit_kills_backgrounded_grandchildren() {
+        use std::os::unix::process::CommandExt;
+        // First a grandchild that releases the pipes (normal exit path), then
+        // one that keeps them open (drain-deadline path).
+        for script in [
+            "sleep 60 >/dev/null 2>&1 & echo $! >&2",
+            "sleep 60 & echo $! >&2",
+        ] {
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", script])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setpgid(0, 0) == -1 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+            let mut child = command.spawn().unwrap();
+            let group = child.id() as i32;
+            let (status, timed_out, _, err, _, _) =
+                capture_process(&mut child, 1024, Duration::from_secs(10), true).unwrap();
+            assert_eq!(status, Some(0));
+            assert!(!timed_out);
+            let grandchild: i32 = String::from_utf8(err).unwrap().trim().parse().unwrap();
+            // The killed grandchild is reparented and reaped by launchd shortly.
+            let start = Instant::now();
+            while unsafe { libc::kill(-group, 0) } == 0 || unsafe { libc::kill(grandchild, 0) } == 0
+            {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "process group {group} survived: {script}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 
     #[test]
