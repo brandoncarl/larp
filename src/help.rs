@@ -72,7 +72,7 @@ command                                                     Saved commands
 
 secret                                                      1Password references
   add <project> <name> <op://reference>                     Register a reference
-  import <project> <file> [--adopt-existing]                Import references from a file
+  import <project> <file>                                   Import references from a file
   remove <project> <name>                                   Remove a reference and its grants
   list <project>                                            Show references
 
@@ -118,7 +118,7 @@ Lookup uses this terminal's PATH first and the project's node_modules/.bin last.
 Command env changes only secret bindings; its clients need only the command grant."#,
         Some("secret") => r#"Register 1Password references, not secret values.
   secret add <project> <name> <op://vault/item/field>
-  secret import <project> <file> [--adopt-existing]
+  secret import <project> <file>
   secret list <project>
   secret remove <project> <name>
 Import reads NAME=op://... lines. It skips matches and asks about conflicts:
@@ -202,7 +202,7 @@ pub(crate) fn print_action(topic: &str, action: &str) -> Result<(), String> {
         ("command", "remove") => "command remove <project> <name>\nRemove a fixed command and related grants.",
         ("command", "list") => "command list <project>\nShow fixed commands, working directories, bound secret variable names, and pinned executables.",
         ("secret", "add") => "secret add <project> <name> <op://vault/item/field>\nRegister a 1Password reference, not its value.",
-        ("secret", "import") => "secret import <project> <file> [--adopt-existing]\nRegister NAME=op://... entries. Relative paths are resolved from the current directory and confirmed before reading. Validate the whole file first, skip identical entries, then resolve conflicts with Yes, No, or Abort before saving anything. Save the file path for project refresh. Use --adopt-existing to explicitly let refresh manage matching pre-existing entries.",
+        ("secret", "import") => "secret import <project> <file>\nRegister NAME=op://... entries. Relative paths are resolved from the current directory and confirmed before reading. Validate the whole file first, skip identical entries, then resolve conflicts with Yes, No, or Abort before saving anything. Save the file path for project refresh.",
         ("secret", "remove") => "secret remove <project> <name>\nRemove a reference and its grants.",
         ("secret", "list") => "secret list <project>\nShow registered names and 1Password references.",
         ("permission", "add" | "grant") => "permission add <client> command|secret <project> <name>\npermission add <client> exec <project>\nGrant one capability. Exec plus a secret grant permits arbitrary code with the secret.",

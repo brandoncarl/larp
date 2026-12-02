@@ -245,12 +245,7 @@ pub fn run(args: &[String], session: &AdminSession) -> Result<(), String> {
             item.secrets.insert(name.to_string(), reference.to_string());
             changed = true;
         }
-        ["secret", "import", project, path, flags @ ..] => {
-            let adopt = match flags {
-                [] => false,
-                ["--adopt-existing"] => true,
-                _ => return Err("usage: secret import <project> <file> [--adopt-existing]".into()),
-            };
+        ["secret", "import", project, path] => {
             let item = project_mut(&mut registry, project)?;
             let (resolved, relative) = resolve_import_path(
                 path,
@@ -263,21 +258,12 @@ pub fn run(args: &[String], session: &AdminSession) -> Result<(), String> {
             let incoming = crate::env_file::read(source)?;
             let plan = plan_secret_import(&item.secrets, &incoming, confirm_secret_overwrite)?;
             for (name, reference) in &plan.changes {
-                if adopt || !item.secrets.contains_key(name) {
+                if !item.secrets.contains_key(name) {
                     item.imported_secrets.insert(name.clone());
                 }
                 item.secrets.insert(name.clone(), reference.clone());
             }
-            if adopt {
-                item.imported_secrets.extend(
-                    incoming
-                        .iter()
-                        .filter(|(name, reference)| item.secrets.get(*name) == Some(*reference))
-                        .map(|(name, _)| name.clone()),
-                );
-            }
-            changed =
-                item.secret_sources.insert(source.to_owned()) || !plan.changes.is_empty() || adopt;
+            changed = item.secret_sources.insert(source.to_owned()) || !plan.changes.is_empty();
             import_report = Some(plan);
         }
         ["secret", "remove", project, name] => {

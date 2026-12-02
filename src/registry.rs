@@ -76,8 +76,6 @@ pub struct Project {
     pub imported_secrets: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub command_sources: BTreeMap<String, BTreeSet<String>>,
-    #[serde(default, rename = "env", skip_serializing)]
-    pub _legacy_env: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -154,7 +152,24 @@ impl Registry {
         if registry.version != 1 {
             return Err("unsupported LARP registry version".into());
         }
+        registry.check_bindings()?;
         Ok(registry)
+    }
+
+    /// `command env` always records the files it bound from; bindings
+    /// without them were saved by an older LARP and refresh cannot manage
+    /// them. Checked on load and before every save.
+    fn check_bindings(&self) -> Result<(), String> {
+        for (project_name, project) in &self.projects {
+            for (name, command) in &project.commands {
+                if !command.env.is_empty() && !project.command_sources.contains_key(name) {
+                    return Err(format!(
+                        "invalid LARP registry: command {project_name}/{name} has secret bindings saved by an older LARP without their reference files. Remove its \"env\" from registry.json, then run 'command env {project_name} {name} <file> ...' in larp admin, which will ask you to review and re-sign the registry"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -184,6 +199,7 @@ impl Registry {
     /// Sign and write the registry with its detached signature. Callers hold
     /// the registry lock.
     pub fn save_at(&mut self, dir: &Path, signer: &RegistrySigner) -> Result<(), String> {
+        self.check_bindings()?;
         let counter = signing::next_counter(self.counter, signing::high_water(dir)?)?;
         let mut bytes = serde_json::to_vec(self).map_err(|_| "could not encode LARP registry")?;
         let result = signer
@@ -287,6 +303,11 @@ pub fn absolute_path(value: &str) -> Result<(), String> {
 fn older_shape(bytes: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     for (project_name, project) in value.get("projects")?.as_object()? {
+        if project.get("env").is_some() {
+            return Some(format!(
+                "invalid LARP registry: project {project_name} has project-level environment bindings saved by an older LARP. Remove its \"env\" from registry.json and bind secrets per command with 'command env' in larp admin, which will ask you to review and re-sign the registry"
+            ));
+        }
         for (name, command) in project.get("commands")?.as_object()? {
             if command.get("executable").is_none() {
                 return Some(format!(
@@ -418,15 +439,25 @@ mod tests {
     }
 
     #[test]
-    fn legacy_environment_bindings_are_ignored_and_removed_on_save() {
-        let old = r#"{"version":1,"clients":{},"projects":{"demo":{"cwd":"/tmp","commands":{},"secrets":{"token":"op://Vault/Item/Field"},"env":{"TOKEN":{"secret":"token","optional":false}}}}}"#;
-        let registry: Registry = serde_json::from_str(old).unwrap();
-        assert_eq!(
-            registry.projects["demo"].secrets["token"],
-            "op://Vault/Item/Field"
+    fn older_environment_bindings_fail_to_load_by_name() {
+        let project_env = r#"{"version":1,"clients":{},"projects":{"demo":{"cwd":"/tmp","commands":{},"secrets":{"token":"op://Vault/Item/Field"},"env":{"TOKEN":{"secret":"token","optional":false}}}}}"#;
+        let error = Registry::from_bytes(project_env.as_bytes()).err().unwrap();
+        assert!(error.contains("project demo has project-level"), "{error}");
+
+        let command =
+            r#"{"argv":["pwd"],"cwd":"/tmp","env":{"TOKEN":"token"},"executable":"/bin/pwd"}"#;
+        let sourceless = format!(
+            r#"{{"version":1,"clients":{{}},"projects":{{"demo":{{"cwd":"/tmp","commands":{{"check":{command}}},"secrets":{{"token":"op://Vault/Item/Field"}}}}}}}}"#
         );
-        let saved = serde_json::to_string(&registry).unwrap();
-        assert!(!saved.contains("\"env\""));
+        let error = Registry::from_bytes(sourceless.as_bytes()).err().unwrap();
+        assert!(error.contains("command demo/check"), "{error}");
+        assert!(error.contains("command env demo check"), "{error}");
+
+        let sourced = format!(
+            r#"{{"version":1,"clients":{{}},"projects":{{"demo":{{"cwd":"/tmp","commands":{{"check":{command}}},"secrets":{{"token":"op://Vault/Item/Field"}},"secret_sources":["/tmp/.env.op"],"imported_secrets":["token"],"command_sources":{{"check":["/tmp/.env.op"]}}}}}}}}"#
+        );
+        let registry = Registry::from_bytes(sourced.as_bytes()).unwrap();
+        assert_eq!(serde_json::to_string(&registry).unwrap(), sourced);
     }
 
     #[test]

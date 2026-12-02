@@ -104,7 +104,7 @@ project refresh demo
 
 After editing the files, run `project refresh demo` to add, update, or remove imported references and rebuild each command’s bindings from its saved sources. Manually registered secrets retain their references. The files usually live in the project directory, where an agent can edit them, so refresh first lists every change: each secret added, removed, or repointed (with its old and new reference), each binding added or removed per command, and each direct grant that would be removed. Type `yes` to save them all; anything else saves nothing. If nothing changed, refresh says so and saves nothing. A non-interactive refresh with changes fails without changes. Removing an imported secret also removes its direct grants and old bindings. Existing command grants apply to the refreshed bindings. Refresh saves the project as one change after all files validate. Files may be empty, and overlapping names must agree on their reference. Keep the source files at their registered paths.
 
-Older imports and command bindings were saved without source paths. Re-run `secret import` for each source and `command env` for each command. Use `secret import <project> <file> --adopt-existing` only with a file whose matching pre-existing registrations you want refresh to manage.
+A registry with command bindings saved without their reference files, or with project-level environment bindings, by an older LARP fails to load and names the project or command; remove that `env` from `registry.json` and run `command env` again.
 
 ## MCP tools
 
@@ -163,7 +163,7 @@ command update <project> <name> <command> [--cwd <path>]
 command env <project> <name> <file> [<file> ...] | --clear
 command remove <project> <name>      command list <project>
 secret add <project> <name> <op://reference>
-secret import <project> <file> [--adopt-existing]
+secret import <project> <file>
 secret remove <project> <name>       secret list <project>
 permission add <client> command|secret <project> <name>
 permission remove <client> command|secret <project> <name>
@@ -199,7 +199,7 @@ Signing protects the registry, not files outside it. The only storage an agent c
 
 ## Security and storage
 
-LARP stores its configuration in `~/.madscience/larp/`: the registry in `registry.json`, its signature in `registry.sig`, the highest signed counter in `registry.counter`, the signing anchor in `signing.json`, and the audit log. An `admin.phc` password verifier left by an earlier version is ignored and deleted on the next save. LARP creates `~/.madscience` as `0700` if it is missing and leaves an existing directory's mode alone, refusing it only if another user owns it or it is group- or world-writable. The `larp` directory is `0700`; files are `0600`. The registry holds references and grants, not resolved values. Existing registry files with legacy environment bindings still load; those bindings are ignored and removed on the next save. LARP no longer moves configuration from `~/.config/larp` (LARP 0.1.8 and earlier) or `~/Library/Application Support/LARP`: if one of those exists and `~/.madscience/larp` does not, LARP stops and asks you to move it by hand.
+LARP stores its configuration in `~/.madscience/larp/`: the registry in `registry.json`, its signature in `registry.sig`, the highest signed counter in `registry.counter`, the signing anchor in `signing.json`, and the audit log. An `admin.phc` password verifier left by an earlier version is ignored and deleted on the next save. LARP creates `~/.madscience` as `0700` if it is missing and leaves an existing directory's mode alone, refusing it only if another user owns it or it is group- or world-writable. The `larp` directory is `0700`; files are `0600`. The registry holds references and grants, not resolved values. LARP no longer moves configuration from `~/.config/larp` (LARP 0.1.8 and earlier) or `~/Library/Application Support/LARP`: if one of those exists and `~/.madscience/larp` does not, LARP stops and asks you to move it by hand.
 
 MCP captures stdout and stderr and returns them after the command ends, with exit code, timeout, and truncation status. Each stream is limited to 64 KiB; commands time out after 180 seconds by default. Set the per-command limit with `larp start --timeout 600` (seconds, positive whole number). Direct `exec` calls to the `op` executable are rejected; scripts and shell commands can still invoke it. LARP replaces loaded secret values and common Base64, hex, URL, and JSON encodings in returned logs with `REDACTED`. Partial values, hashes, and custom transformations can still leak. Commands run as your macOS user and are not sandboxed. Each command runs in its own process group. When the command exits, times out, or fails, LARP kills that whole group, so a process the command started in the background does not keep running with its secrets. A descendant that calls `setsid` (or otherwise leaves the group, as daemons do) is not reached and keeps running. LARP snapshots the `PATH` of `larp start` and passes it to child processes, followed by the project's `node_modules/.bin`. MCP callers cannot override it. The launched executable's directory comes first so its scripts can find it. A file in `node_modules/.bin` can never shadow a tool on `PATH`, either when LARP resolves an `exec` or when a child looks up a nested tool.
 
