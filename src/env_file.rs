@@ -9,6 +9,14 @@ const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_VARIABLES: usize = 256;
 
 pub fn read(path: &str) -> Result<BTreeMap<String, String>, String> {
+    let entries = read_source(path)?;
+    if entries.is_empty() {
+        return Err("reference file has no variables".into());
+    }
+    Ok(entries)
+}
+
+pub(crate) fn read_source(path: &str) -> Result<BTreeMap<String, String>, String> {
     registry::absolute_path(path)?;
     let file = OpenOptions::new()
         .read(true)
@@ -81,9 +89,6 @@ fn parse(contents: &str) -> Result<BTreeMap<String, String>, String> {
         if entries.len() > MAX_VARIABLES {
             return Err("reference file has too many variables".into());
         }
-    }
-    if entries.is_empty() {
-        return Err("reference file has no variables".into());
     }
     Ok(entries)
 }

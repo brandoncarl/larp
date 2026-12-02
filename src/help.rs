@@ -57,19 +57,20 @@ project                                                     Commands and secrets
   add <name> [--cwd <path>]                                 Create a project
   cwd <name> <path>                                         Set the working directory
   rename <old> <new>                                        Rename a project and its grants
+  refresh <name>                                            Refresh secrets and command bindings
   remove <name>                                             Remove a project and its grants
   list                                                      Show projects
 
 command                                                     Saved commands
   add <project> <name> "<command>" [--cwd <path>]           Save a command
   update <project> <name> "<command>" [--cwd <path>]        Replace a command; keep grants
-  env <project> <name> <file>|--clear                        Set secret bindings only
+  env <project> <name> <file> [<file> ...] | --clear        Set secret bindings only
   remove <project> <name>                                   Remove a command
   list <project>                                            Show saved commands
 
 secret                                                      1Password references
   add <project> <name> <op://reference>                     Register a reference
-  import <project> <file>                                   Import references from a file
+  import <project> <file> [--adopt-existing]                Import references from a file
   remove <project> <name>                                   Remove a reference and its grants
   list <project>                                            Show references
 
@@ -100,19 +101,20 @@ Option+Left/Right moves by word; Up/Down browses history."#,
   project add <name> [--cwd <absolute-directory>]
   project cwd <name> <absolute-directory>
   project rename <old> <new>
+  project refresh <name>
   project list
   project remove <name>"#,
         Some("command") => r#"Save a command and its working directory.
   command add <project> <name> "<command and arguments>" [--cwd <directory>]
   command update <project> <name> "<command and arguments>" [--cwd <directory>]
-  command env <project> <name> <reference-file>|--clear
+  command env <project> <name> <reference-file> [<reference-file> ...] | --clear
   command list <project>
   command remove <project> <name>
 Relative --cwd and reference-file paths are confirmed before saving.
 Command env changes only secret bindings; its clients need only the command grant."#,
         Some("secret") => r#"Register 1Password references, not secret values.
   secret add <project> <name> <op://vault/item/field>
-  secret import <project> <file>
+  secret import <project> <file> [--adopt-existing]
   secret list <project>
   secret remove <project> <name>
 Import reads NAME=op://... lines. It skips matches and asks about conflicts:
@@ -185,15 +187,16 @@ pub(crate) fn print_action(topic: &str, action: &str) -> Result<(), String> {
         ("project", "add") => "project add <name> [--cwd <absolute-directory>]\nCreate a project. Without --cwd, use the current directory.",
         ("project", "cwd") => "project cwd <name> <absolute-directory>\nSet the fixed working directory used by MCP exec.",
         ("project", "rename") => "project rename <old> <new>\nRename a project, keeping its commands, secrets, and client grants.",
+        ("project", "refresh") => "project refresh <name>\nReload saved project import files and command environment files. Preserve manually registered secrets.",
         ("project", "remove") => "project remove <name>\nRemove the project and its client grants.",
         ("project", "list") => "project list\nShow projects and their exec working directories.",
         ("command", "add") => "command add <project> <name> \"<command and arguments>\" [--cwd <directory>]\nSave a command. Relative --cwd paths are confirmed.",
         ("command", "update") => "command update <project> <name> \"<command and arguments>\" [--cwd <directory>]\nReplace a saved command and keep its grants and secret bindings. Without --cwd, keep its cwd.",
-        ("command", "env") => "command env <project> <name> <reference-file>|--clear\nBind registered secrets from a reference file without changing argv or cwd. Relative paths are confirmed; --clear removes bindings.",
+        ("command", "env") => "command env <project> <name> <reference-file> [<reference-file> ...] | --clear\nBind registered secrets from one or more reference files without changing argv or cwd. Relative paths are confirmed; --clear removes bindings.",
         ("command", "remove") => "command remove <project> <name>\nRemove a fixed command and related grants.",
         ("command", "list") => "command list <project>\nShow fixed commands, working directories, and bound secret variable names.",
         ("secret", "add") => "secret add <project> <name> <op://vault/item/field>\nRegister a 1Password reference, not its value.",
-        ("secret", "import") => "secret import <project> <file>\nRegister NAME=op://... entries. Relative paths are resolved from the current directory and confirmed before reading. Validate the whole file first, skip identical entries, then resolve conflicts with Yes, No, or Abort before saving anything. Existing grants are unchanged.",
+        ("secret", "import") => "secret import <project> <file> [--adopt-existing]\nRegister NAME=op://... entries. Relative paths are resolved from the current directory and confirmed before reading. Validate the whole file first, skip identical entries, then resolve conflicts with Yes, No, or Abort before saving anything. Save the file path for project refresh. Use --adopt-existing to explicitly let refresh manage matching pre-existing entries.",
         ("secret", "remove") => "secret remove <project> <name>\nRemove a reference and its grants.",
         ("secret", "list") => "secret list <project>\nShow registered names and 1Password references.",
         ("permission", "add" | "grant") => "permission add <client> command|secret <project> <name>\npermission add <client> exec <project>\nGrant one capability. Exec plus a secret grant permits arbitrary code with the secret.",

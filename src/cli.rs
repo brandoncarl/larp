@@ -1,6 +1,6 @@
 use crate::admin::AdminSession;
 use crate::registry::{self, Client, Project, RegisteredCommand, Registry};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -86,6 +86,10 @@ pub fn run(args: &[String], _: &AdminSession) -> Result<(), String> {
             project_mut(&mut registry, name)?.cwd = cwd;
             changed = true;
         }
+        ["project", "refresh", name] => {
+            refresh_project(&mut registry, name)?;
+            changed = true;
+        }
         ["project", "rename", old, new] => {
             registry.rename_project(old, new)?;
             changed = true;
@@ -140,40 +144,49 @@ pub fn run(args: &[String], _: &AdminSession) -> Result<(), String> {
             changed = true;
         }
         ["command", "env", project, name, "--clear"] => {
-            project_mut(&mut registry, project)?
-                .commands
+            let item = project_mut(&mut registry, project)?;
+            item.commands
                 .get_mut(*name)
                 .ok_or("command does not exist")?
                 .env
                 .clear();
+            item.command_sources.remove(*name);
             changed = true;
         }
-        ["command", "env", project, name, path] => {
-            if !project_ref(&registry, project)?
-                .commands
-                .contains_key(*name)
-            {
+        ["command", "env", project, name, paths @ ..] if !paths.is_empty() => {
+            let item = project_ref(&registry, project)?;
+            if !item.commands.contains_key(*name) {
                 return Err("command does not exist".into());
             }
             let current = std::env::current_dir().map_err(|_| "could not read cwd")?;
-            let (resolved, relative) = resolve_import_path(path, &current)?;
-            if relative {
-                confirm_reference_path(&resolved, "command environment")?;
+            let mut sources = BTreeSet::new();
+            for path in paths {
+                let (resolved, relative) = resolve_import_path(path, &current)?;
+                if relative {
+                    confirm_reference_path(&resolved, "command environment")?;
+                }
+                sources.insert(
+                    resolved
+                        .to_str()
+                        .ok_or("reference path must be UTF-8")?
+                        .to_owned(),
+                );
             }
-            let mappings = crate::env_file::read(&resolved.to_string_lossy())?;
-            let env = command_env_bindings(project_ref(&registry, project)?, &mappings)?;
-            project_mut(&mut registry, project)?
+            let mappings = read_sources(&sources, &mut BTreeMap::new())?;
+            let env = command_env_bindings(&item.secrets, &mappings)?;
+            let target = project_mut(&mut registry, project)?;
+            target
                 .commands
                 .get_mut(*name)
                 .expect("command checked above")
                 .env = env;
+            target.command_sources.insert((*name).to_owned(), sources);
             changed = true;
         }
         ["command", "remove", project, name] => {
-            required_remove(
-                project_mut(&mut registry, project)?.commands.remove(*name),
-                "command",
-            )?;
+            let item = project_mut(&mut registry, project)?;
+            required_remove(item.commands.remove(*name), "command")?;
+            item.command_sources.remove(*name);
             for client in registry.clients.values_mut() {
                 client
                     .commands
@@ -211,8 +224,13 @@ pub fn run(args: &[String], _: &AdminSession) -> Result<(), String> {
             item.secrets.insert(name.to_string(), reference.to_string());
             changed = true;
         }
-        ["secret", "import", project, path] => {
-            let existing = &project_ref(&registry, project)?.secrets;
+        ["secret", "import", project, path, flags @ ..] => {
+            let adopt = match flags {
+                [] => false,
+                ["--adopt-existing"] => true,
+                _ => return Err("usage: secret import <project> <file> [--adopt-existing]".into()),
+            };
+            let item = project_mut(&mut registry, project)?;
             let (resolved, relative) = resolve_import_path(
                 path,
                 &std::env::current_dir().map_err(|_| "could not read cwd")?,
@@ -220,13 +238,25 @@ pub fn run(args: &[String], _: &AdminSession) -> Result<(), String> {
             if relative {
                 confirm_import_path(&resolved)?;
             }
-            let incoming = crate::env_file::read(&resolved.to_string_lossy())?;
-            let plan = plan_secret_import(existing, &incoming, confirm_secret_overwrite)?;
-            let item = project_mut(&mut registry, project)?;
-            for (name, reference) in plan.changes.iter().cloned() {
-                item.secrets.insert(name, reference);
+            let source = resolved.to_str().ok_or("reference path must be UTF-8")?;
+            let incoming = crate::env_file::read(source)?;
+            let plan = plan_secret_import(&item.secrets, &incoming, confirm_secret_overwrite)?;
+            for (name, reference) in &plan.changes {
+                if adopt || !item.secrets.contains_key(name) {
+                    item.imported_secrets.insert(name.clone());
+                }
+                item.secrets.insert(name.clone(), reference.clone());
             }
-            changed = !plan.changes.is_empty();
+            if adopt {
+                item.imported_secrets.extend(
+                    incoming
+                        .iter()
+                        .filter(|(name, reference)| item.secrets.get(*name) == Some(*reference))
+                        .map(|(name, _)| name.clone()),
+                );
+            }
+            changed =
+                item.secret_sources.insert(source.to_owned()) || !plan.changes.is_empty() || adopt;
             import_report = Some(plan);
         }
         ["secret", "remove", project, name] => {
@@ -393,6 +423,9 @@ fn success_message(words: &[&str]) -> String {
             format!("Saved {kind} {name}.")
         }
         [kind, "remove", name, ..] => format!("Removed {kind} {name}."),
+        ["project", "refresh", name] => {
+            format!("Refreshed project {name} and its command bindings.")
+        }
         ["project", "cwd", name, ..] => format!("Updated working directory for {name}."),
         ["project", "rename", old, new] => format!("Renamed project {old} to {new}."),
         _ => "Saved.".into(),
@@ -400,13 +433,13 @@ fn success_message(words: &[&str]) -> String {
 }
 
 fn command_env_bindings(
-    project: &Project,
+    secrets: &BTreeMap<String, String>,
     mappings: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, String> {
     mappings
         .iter()
         .map(|(variable, reference)| {
-            if project.secrets.get(variable) != Some(reference) {
+            if secrets.get(variable) != Some(reference) {
                 return Err(format!(
                     "command environment {variable} must match a registered secret of the same name"
                 ));
@@ -414,6 +447,87 @@ fn command_env_bindings(
             Ok((variable.clone(), variable.clone()))
         })
         .collect()
+}
+
+fn read_sources(
+    paths: &BTreeSet<String>,
+    cache: &mut BTreeMap<String, BTreeMap<String, String>>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut merged = BTreeMap::new();
+    for path in paths {
+        let entries = match cache.entry(path.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(
+                crate::env_file::read_source(path).map_err(|error| format!("{path}: {error}"))?,
+            ),
+        };
+        for (name, reference) in entries.iter() {
+            match merged.entry(name.clone()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(reference.clone());
+                }
+                Entry::Occupied(entry) if entry.get() != reference => {
+                    return Err(format!("Reference files disagree for {name} ({path})"));
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+    }
+    Ok(merged)
+}
+
+/// Reload a project's saved reference files and save the project as one
+/// change after all of them validate.
+fn refresh_project(registry: &mut Registry, project_name: &str) -> Result<(), String> {
+    let project = project_ref(registry, project_name)?;
+    if project.secret_sources.is_empty() && project.command_sources.is_empty() {
+        return Err("No saved reference files; use 'secret import' and 'command env' first".into());
+    }
+    let mut cache = BTreeMap::new();
+    let incoming = read_sources(&project.secret_sources, &mut cache)?;
+    let mut secrets = project.secrets.clone();
+    secrets.retain(|name, _| !project.imported_secrets.contains(name));
+    let mut imported = BTreeSet::new();
+    for (name, reference) in incoming {
+        if let Entry::Vacant(entry) = secrets.entry(name.clone()) {
+            entry.insert(reference);
+            imported.insert(name);
+        }
+    }
+    let removed: Vec<_> = project
+        .imported_secrets
+        .difference(&imported)
+        .cloned()
+        .collect();
+    let mut environments = BTreeMap::new();
+    for (name, paths) in &project.command_sources {
+        if !project.commands.contains_key(name) {
+            return Err(format!(
+                "Saved reference files have no command named {name}"
+            ));
+        }
+        let mappings = read_sources(paths, &mut cache)?;
+        let bindings = command_env_bindings(&secrets, &mappings)
+            .map_err(|error| format!("Command {name}: {error}"))?;
+        environments.insert(name.clone(), bindings);
+    }
+
+    let mut candidate = registry.clone();
+    for name in removed {
+        candidate.remove_secret(project_name, &name)?;
+    }
+    let project = project_mut(&mut candidate, project_name)?;
+    project.secrets = secrets;
+    project.imported_secrets = imported;
+    for (name, env) in environments {
+        project
+            .commands
+            .get_mut(&name)
+            .expect("registered source has a command")
+            .env = env;
+    }
+    *registry = candidate;
+    Ok(())
 }
 
 fn resolve_import_path(path: &str, cwd: &Path) -> Result<(PathBuf, bool), String> {
@@ -781,7 +895,8 @@ mod tests {
         command_env_bindings, plan_secret_import, resolve_command_cwd, resolve_import_path,
         ImportDecision,
     };
-    use std::collections::BTreeMap;
+    use crate::registry::{Client, Project, RegisteredCommand, Registry};
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
 
     #[test]
@@ -792,13 +907,100 @@ mod tests {
             .insert("API_KEY".into(), "op://vault/item/key".into());
         let mappings = BTreeMap::from([("API_KEY".into(), "op://vault/item/key".into())]);
         assert_eq!(
-            command_env_bindings(&project, &mappings).unwrap()["API_KEY"],
+            command_env_bindings(&project.secrets, &mappings).unwrap()["API_KEY"],
             "API_KEY"
         );
         let wrong = BTreeMap::from([("API_KEY".into(), "op://vault/other/key".into())]);
-        assert!(command_env_bindings(&project, &wrong).is_err());
+        assert!(command_env_bindings(&project.secrets, &wrong).is_err());
         let alias = BTreeMap::from([("ALIAS".into(), "op://vault/item/key".into())]);
-        assert!(command_env_bindings(&project, &alias).is_err());
+        assert!(command_env_bindings(&project.secrets, &alias).is_err());
+    }
+
+    #[test]
+    fn refresh_updates_two_file_bindings_and_preserves_manual_secrets() {
+        let root = std::env::temp_dir().join(format!("larp-refresh-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let shared = root.join("common.env.op");
+        let release = root.join("release.env.op");
+        std::fs::write(
+            &shared,
+            "ROTATED=op://vault/item/new\nMANUAL=op://vault/item/added-to-source\n",
+        )
+        .unwrap();
+        std::fs::write(&release, "NEW=op://vault/item/newly-added\n").unwrap();
+        let shared = shared.to_str().unwrap().to_owned();
+        let release = release.to_str().unwrap().to_owned();
+        let mut project = Project {
+            secret_sources: BTreeSet::from([shared.clone(), release.clone()]),
+            imported_secrets: BTreeSet::from(["ROTATED".into(), "REMOVED".into()]),
+            secrets: BTreeMap::from([
+                ("ROTATED".into(), "op://vault/item/old".into()),
+                ("REMOVED".into(), "op://vault/item/removed".into()),
+                ("MANUAL".into(), "op://vault/item/manual".into()),
+            ]),
+            ..Project::default()
+        };
+        for name in ["plan", "deploy", "legacy"] {
+            project.commands.insert(
+                name.into(),
+                RegisteredCommand {
+                    argv: vec!["/usr/bin/true".into()],
+                    cwd: "/tmp".into(),
+                    env: BTreeMap::from([("REMOVED".into(), "REMOVED".into())]),
+                },
+            );
+        }
+        project
+            .command_sources
+            .insert("plan".into(), BTreeSet::from([shared.clone()]));
+        project.command_sources.insert(
+            "deploy".into(),
+            BTreeSet::from([shared.clone(), release.clone()]),
+        );
+        let mut registry = Registry::default();
+        registry.projects.insert("demo".into(), project);
+        registry.clients.insert(
+            "client".into(),
+            Client {
+                process: "/bin/client".into(),
+                identity: Default::default(),
+                commands: BTreeSet::from([("demo".into(), "deploy".into())]),
+                secrets: BTreeSet::from([("demo".into(), "REMOVED".into())]),
+                exec: BTreeSet::new(),
+            },
+        );
+        // An incompatible manual reference prevents a command update and keeps the project intact.
+        let before = serde_json::to_value(&registry).unwrap();
+        assert!(super::refresh_project(&mut registry, "demo").is_err());
+        assert_eq!(serde_json::to_value(&registry).unwrap(), before);
+
+        std::fs::write(&shared, "ROTATED=op://vault/item/new\n").unwrap();
+        super::refresh_project(&mut registry, "demo").unwrap();
+        let project = &registry.projects["demo"];
+        assert_eq!(project.secrets["MANUAL"], "op://vault/item/manual");
+        assert_eq!(project.secrets["ROTATED"], "op://vault/item/new");
+        assert_eq!(project.secrets["NEW"], "op://vault/item/newly-added");
+        assert!(!project.secrets.contains_key("REMOVED"));
+        assert_eq!(project.commands["plan"].env.len(), 1);
+        assert_eq!(project.commands["deploy"].env["NEW"], "NEW");
+        assert_eq!(project.commands["deploy"].env["ROTATED"], "ROTATED");
+        assert_eq!(project.commands["deploy"].argv, ["/usr/bin/true"]);
+        assert_eq!(project.commands["deploy"].cwd, "/tmp");
+        assert!(project.commands["legacy"].env.is_empty());
+        assert!(registry.clients["client"].secrets.is_empty());
+        assert_eq!(registry.clients["client"].commands.len(), 1);
+
+        let before = serde_json::to_value(&registry).unwrap();
+        std::fs::write(&release, "ROTATED=op://vault/item/conflict\n").unwrap();
+        assert!(super::refresh_project(&mut registry, "demo").is_err());
+        assert_eq!(serde_json::to_value(&registry).unwrap(), before);
+        std::fs::write(&release, "# empty source\n").unwrap();
+        super::refresh_project(&mut registry, "demo").unwrap();
+        assert!(!registry.projects["demo"].secrets.contains_key("NEW"));
+        assert!(!registry.projects["demo"].commands["deploy"]
+            .env
+            .contains_key("NEW"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

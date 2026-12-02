@@ -71,9 +71,25 @@ For a relative path, LARP resolves it from the admin console's current directory
 
 For caller-supplied `env`, the file is read for each MCP call. LARP matches each `op://` reference to a secret registered under that project, checks the calling client's secret grant, and injects the value already held in memory. It rejects the whole call if any reference is unregistered or ungranted. Changing the file needs no restart when all its references are already registered and loaded. Registering a new reference loads it on the next MCP call. To pick up a changed value at an unchanged reference, restart `larp start`.
 
-An administrator can bind a reference file to an existing command with `command env <project> <name> <path>`. Every variable must have a registered secret of the same name and matching reference. LARP saves the variable-to-secret names, not the file path or values. Running that command injects those secrets from the first-load cache without an `env` argument or separate client secret grants. The command grant therefore authorizes use of every secret bound to the command. `exec` does not receive these bindings. If a caller also passes `env`, it cannot override a saved command variable. Run `command env` again to replace the bindings or use `--clear` to remove them. Neither action changes the saved arguments or working directory.
+An administrator can bind a reference file to an existing command with `command env <project> <name> <path>`. Every variable must have a registered secret of the same name and matching reference. LARP saves the variable-to-secret names and the source file paths. You can pass multiple files in one `command env` call. Running that command injects those secrets from the first-load cache without an `env` argument or separate client secret grants. The command grant therefore authorizes use of every secret bound to the command. `exec` does not receive these bindings. If a caller also passes `env`, it cannot override a saved command variable. Run `command env` again to replace the bindings or use `--clear` to remove them. Neither action changes the saved arguments or working directory.
 
-The `env` parameter is an **absolute path** to a regular reference-only file. It is optional; without it, LARP injects only a command's saved bindings, if any. The file is limited to 1 MiB and 256 variables. Plaintext values, duplicate names, and reserved execution variables such as `PATH` are rejected. LARP does not save the file path or resolved values in its registry.
+The `env` parameter is an **absolute path** to a regular reference-only file. It is optional; without it, LARP injects only a command's saved bindings, if any. The file is limited to 1 MiB and 256 variables. Plaintext values, duplicate names, and reserved execution variables such as `PATH` are rejected. LARP does not save a caller-supplied file path or resolved values in its registry.
+
+## Refresh a project
+
+Register each source with `secret import`, then set the files each command needs. For example, in the admin console:
+
+```text
+secret import demo /path/to/common.env.op
+secret import demo /path/to/deploy.env.op
+command env demo plan /path/to/common.env.op
+command env demo deploy /path/to/common.env.op /path/to/deploy.env.op
+project refresh demo
+```
+
+After editing the files, run `project refresh demo` to add, update, or remove imported references and rebuild each command’s bindings from its saved sources. Manually registered secrets retain their references. Removing an imported secret also removes its direct grants and old bindings. Existing command grants apply to the refreshed bindings. Refresh saves the project as one change after all files validate. Files may be empty, and overlapping names must agree on their reference. Keep the source files at their registered paths.
+
+Older imports and command bindings were saved without source paths. Re-run `secret import` for each source and `command env` for each command. Use `secret import <project> <file> --adopt-existing` only with a file whose matching pre-existing registrations you want refresh to manage.
 
 ## MCP tools
 
@@ -125,13 +141,14 @@ client add [name process-path]       client update <name> [process-path]
 client remove <name>                 client list
 project add <name> [--cwd <path>]    project cwd <name> <path>
 project rename <old> <new>
+project refresh <name>
 project remove <name>                project list
 command add <project> <name> <command> [--cwd <path>]
 command update <project> <name> <command> [--cwd <path>]
-command env <project> <name> <file>|--clear
+command env <project> <name> <file> [<file> ...] | --clear
 command remove <project> <name>      command list <project>
 secret add <project> <name> <op://reference>
-secret import <project> <file>
+secret import <project> <file> [--adopt-existing]
 secret remove <project> <name>       secret list <project>
 permission add <client> command|secret <project> <name>
 permission remove <client> command|secret <project> <name>
@@ -146,7 +163,7 @@ password change                     help      exit
 Client paths support `*` within one path component. For example, `client update codex "/Users/B/.codex/packages/app-server-daemon/releases/*/bin/codex"` accepts any single release folder. Quote patterns in shell commands to prevent shell expansion. A pattern must match at least one existing file, and new registrations require all matches to have the same signing identity. Use canonical paths for patterns; symlink paths that resolve outside the pattern are rejected. Only `*` is special; it does not cross `/`. If multiple clients match a running executable, authorization is denied. `client update` preserves all grants. When the new path includes an executable matched by the existing signed registration, it retains that signing identity and avoids re-verifying every installed release. Otherwise it captures the identity from the matching files. Running signed clients are still verified on each connection. Omit the path to be prompted.
 
 `command update` replaces a saved command without removing its client grants or environment bindings. Use it to replace older commands whose executable was saved as an absolute path.
-For `command add` and `command update`, `--cwd` may be relative to the directory where you launched the admin console. LARP shows the resolved directory for confirmation, then saves it. Without `--cwd`, a new command uses the console's current directory; an update keeps the saved directory. `command env` accepts an absolute reference-file path or confirms a relative path before reading it. The file path is not saved.
+For `command add` and `command update`, `--cwd` may be relative to the directory where you launched the admin console. LARP shows the resolved directory for confirmation, then saves it. Without `--cwd`, a new command uses the console's current directory; an update keeps the saved directory. `command env` accepts an absolute reference-file path or confirms a relative path before reading it. Pass all source files in the same invocation to replace a command’s bindings.
 `command list <project>` shows each command's bound environment variable names without exposing values.
 
 ## Security and storage

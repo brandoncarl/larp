@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use zeroize::Zeroize;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Registry {
     #[serde(default = "version_one")]
@@ -27,7 +27,7 @@ impl Default for Registry {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Client {
     pub process: String,
@@ -58,18 +58,24 @@ impl ClientIdentity {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
     #[serde(default)]
     pub cwd: String,
     pub commands: BTreeMap<String, RegisteredCommand>,
     pub secrets: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub secret_sources: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub imported_secrets: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub command_sources: BTreeMap<String, BTreeSet<String>>,
     #[serde(default, rename = "env", skip_serializing)]
     pub _legacy_env: Option<serde_json::Value>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegisteredCommand {
     pub argv: Vec<String>,
@@ -88,6 +94,7 @@ impl Registry {
         if item.secrets.remove(name).is_none() {
             return Err("secret does not exist".into());
         }
+        item.imported_secrets.remove(name);
         let mut affected = Vec::new();
         for (command_name, command) in &mut item.commands {
             let before = command.env.len();
