@@ -37,8 +37,9 @@ jobs:
           cargo test --locked
           sh scripts/build-release.sh --locked --offline
           test "$(lipo -archs target/release/larp)" = '${{ matrix.arch }}'
-          codesign --force --sign - --timestamp=none target/release/larp
+          codesign --force --sign - --options runtime --timestamp=none target/release/larp
           codesign --verify --strict target/release/larp
+          codesign --display --verbose target/release/larp 2>&1 | grep -F "flags=0x10002(adhoc,runtime)"
           target/release/larp help | grep -F 'larp admin'
       - name: Package binary and documentation
         shell: bash
