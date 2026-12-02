@@ -4,9 +4,10 @@ use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-pub fn run(args: &[String], _: &AdminSession) -> Result<(), String> {
+pub fn run(args: &[String], session: &AdminSession) -> Result<(), String> {
+    let signer = session.signer()?;
     let _writer = crate::storage::lock_registry()?;
-    let mut registry = Registry::load()?;
+    let mut registry = Registry::load(signer)?;
     let mut changed = false;
     let mut import_report = None;
     let mut removed_bindings = Vec::new();
@@ -88,8 +89,10 @@ pub fn run(args: &[String], _: &AdminSession) -> Result<(), String> {
             changed = true;
         }
         ["project", "refresh", name] => {
-            refresh_project(&mut registry, name)?;
-            changed = true;
+            changed = refresh_project(&mut registry, name, review_changes)?;
+            if !changed {
+                println!("Project {name} already matches its reference files; nothing saved.");
+            }
         }
         ["project", "rename", old, new] => {
             registry.rename_project(old, new)?;
@@ -183,13 +186,21 @@ pub fn run(args: &[String], _: &AdminSession) -> Result<(), String> {
             }
             let mappings = read_sources(&sources, &mut BTreeMap::new())?;
             let env = command_env_bindings(&item.secrets, &mappings)?;
-            let target = project_mut(&mut registry, project)?;
+            // The files may have been edited since the admin last read them,
+            // so show every binding change before saving it.
+            let mut candidate = registry.clone();
+            let target = project_mut(&mut candidate, project)?;
             target
                 .commands
                 .get_mut(*name)
                 .expect("command checked above")
                 .env = env;
             target.command_sources.insert((*name).to_owned(), sources);
+            let lines = project_changes(&registry, &candidate, project);
+            if !lines.is_empty() {
+                review_changes(&lines)?;
+            }
+            registry = candidate;
             changed = true;
         }
         ["command", "remove", project, name] => {
@@ -282,11 +293,11 @@ pub fn run(args: &[String], _: &AdminSession) -> Result<(), String> {
             changed = true;
         }
         ["secret", "list", project] => {
-            let secrets = &project_ref(&registry, project)?.secrets;
-            if secrets.is_empty() {
+            let item = project_ref(&registry, project)?;
+            if item.secrets.is_empty() {
                 println!("No secrets in {project}. Use 'secret add'.");
             }
-            for (name, reference) in secrets {
+            for (name, reference) in &item.secrets {
                 println!("{name}\t{reference}");
             }
         }
@@ -391,7 +402,7 @@ pub fn run(args: &[String], _: &AdminSession) -> Result<(), String> {
         }
     }
     if changed {
-        registry.save()?;
+        registry.save(signer)?;
         if words.first() != Some(&"secret") || words.get(1) != Some(&"import") {
             crate::ui::success(&success_message(&words));
             if !removed_bindings.is_empty() {
@@ -403,6 +414,9 @@ pub fn run(args: &[String], _: &AdminSession) -> Result<(), String> {
         }
     }
     if let Some(report) = import_report {
+        for (name, reference) in &report.changes {
+            println!("  {name} = {reference}");
+        }
         println!(
             "Secrets: {} added, {} overwritten, {} identical skipped, {} conflicts kept.",
             report.added, report.overwritten, report.identical, report.kept
@@ -494,9 +508,15 @@ fn read_sources(
     Ok(merged)
 }
 
-/// Reload a project's saved reference files and save the project as one
-/// change after all of them validate.
-fn refresh_project(registry: &mut Registry, project_name: &str) -> Result<(), String> {
+/// Reload a project's saved reference files. Their contents may have been
+/// edited by anyone who can write the project directory, so the full change
+/// set is shown and must be confirmed with `review` before anything is
+/// saved. Returns whether the registry changed.
+fn refresh_project(
+    registry: &mut Registry,
+    project_name: &str,
+    review: impl FnOnce(&[String]) -> Result<(), String>,
+) -> Result<bool, String> {
     let project = project_ref(registry, project_name)?;
     if project.secret_sources.is_empty() && project.command_sources.is_empty() {
         return Err("No saved reference files; use 'secret import' and 'command env' first".into());
@@ -544,8 +564,117 @@ fn refresh_project(registry: &mut Registry, project_name: &str) -> Result<(), St
             .expect("registered source has a command")
             .env = env;
     }
+    let lines = project_changes(registry, &candidate, project_name);
+    if lines.is_empty() {
+        return Ok(false);
+    }
+    review(&lines)?;
     *registry = candidate;
-    Ok(())
+    Ok(true)
+}
+
+/// Every secret and binding difference in one project, with old and new
+/// references, plus direct grants that would disappear.
+fn project_changes(before: &Registry, after: &Registry, project: &str) -> Vec<String> {
+    let empty = Project::default();
+    let none = BTreeMap::new();
+    let old = before.projects.get(project).unwrap_or(&empty);
+    let new = after.projects.get(project).unwrap_or(&empty);
+    let mut lines = Vec::new();
+    for (name, reference) in &new.secrets {
+        match old.secrets.get(name) {
+            None => lines.push(format!("  + secret {name} = {reference}")),
+            Some(previous) if previous != reference => {
+                lines.push(format!("  ~ secret {name}: {previous} -> {reference}"))
+            }
+            Some(_) => {}
+        }
+    }
+    for (name, reference) in &old.secrets {
+        if !new.secrets.contains_key(name) {
+            lines.push(format!("  - secret {name} (was {reference})"));
+        }
+    }
+    let commands: BTreeSet<&String> = old.commands.keys().chain(new.commands.keys()).collect();
+    for command in commands {
+        let old_env = old.commands.get(command).map_or(&none, |item| &item.env);
+        let new_env = new.commands.get(command).map_or(&none, |item| &item.env);
+        for (variable, secret) in new_env {
+            if old_env.get(variable) != Some(secret) {
+                lines.push(format!(
+                    "  + command {command} binds {variable} to secret {secret}"
+                ));
+            }
+        }
+        for (variable, secret) in old_env {
+            if new_env.get(variable) != Some(secret) {
+                lines.push(format!(
+                    "  - command {command} no longer binds {variable} (secret {secret})"
+                ));
+            }
+        }
+    }
+    for (client, record) in &before.clients {
+        for grant in record.secrets.iter().filter(|(name, _)| name == project) {
+            if !after
+                .clients
+                .get(client)
+                .is_some_and(|item| item.secrets.contains(grant))
+            {
+                lines.push(format!(
+                    "  - client {client} loses its grant to secret {}",
+                    grant.1
+                ));
+            }
+        }
+    }
+    lines
+}
+
+/// Show a change set and require the admin to type yes before saving it.
+fn review_changes(lines: &[String]) -> Result<(), String> {
+    review_changes_with(lines, stdin_is_terminal(), || {
+        prompt("Type yes to save these changes: ")
+    })
+}
+
+fn review_changes_with(
+    lines: &[String],
+    interactive: bool,
+    read: impl FnOnce() -> Result<String, String>,
+) -> Result<(), String> {
+    println!("Changes to save:");
+    for line in lines {
+        println!("{line}");
+    }
+    if typed_confirmation(interactive, "yes", read)? {
+        Ok(())
+    } else {
+        Err("changes not confirmed; no changes saved".into())
+    }
+}
+
+/// Ask the admin to type `phrase`. Like every admin confirmation, it needs
+/// an interactive terminal, so piped input can never confirm.
+pub(crate) fn confirm_typed(label: &str, phrase: &str) -> Result<bool, String> {
+    typed_confirmation(stdin_is_terminal(), phrase, || prompt(label))
+}
+
+fn typed_confirmation(
+    interactive: bool,
+    phrase: &str,
+    read: impl FnOnce() -> Result<String, String>,
+) -> Result<bool, String> {
+    if !interactive {
+        return Err(
+            "this change needs confirmation in an interactive terminal; no changes saved".into(),
+        );
+    }
+    Ok(read()?.eq_ignore_ascii_case(phrase))
+}
+
+fn stdin_is_terminal() -> bool {
+    unsafe { libc::isatty(libc::STDIN_FILENO) == 1 }
 }
 
 fn resolve_import_path(path: &str, cwd: &Path) -> Result<(PathBuf, bool), String> {
@@ -897,7 +1026,7 @@ fn required_remove<T>(value: Option<T>, kind: &str) -> Result<(), String> {
         .ok_or_else(|| format!("{kind} does not exist"))
 }
 
-fn prompt(label: &str) -> Result<String, String> {
+pub(crate) fn prompt(label: &str) -> Result<String, String> {
     print!("{label}");
     io::stdout().flush().map_err(|_| "could not write prompt")?;
     let mut value = String::new();
@@ -988,13 +1117,32 @@ mod tests {
                 exec: BTreeSet::new(),
             },
         );
+        let accept = |_: &[String]| Ok(());
         // An incompatible manual reference prevents a command update and keeps the project intact.
         let before = serde_json::to_value(&registry).unwrap();
-        assert!(super::refresh_project(&mut registry, "demo").is_err());
+        assert!(super::refresh_project(&mut registry, "demo", accept).is_err());
         assert_eq!(serde_json::to_value(&registry).unwrap(), before);
 
         std::fs::write(&shared, "ROTATED=op://vault/item/new\n").unwrap();
-        super::refresh_project(&mut registry, "demo").unwrap();
+        let mut shown = Vec::new();
+        assert!(super::refresh_project(&mut registry, "demo", |lines| {
+            shown = lines.to_vec();
+            Ok(())
+        })
+        .unwrap());
+        for expected in [
+            "  ~ secret ROTATED: op://vault/item/old -> op://vault/item/new",
+            "  + secret NEW = op://vault/item/newly-added",
+            "  - secret REMOVED (was op://vault/item/removed)",
+            "  + command deploy binds NEW to secret NEW",
+            "  - command legacy no longer binds REMOVED (secret REMOVED)",
+            "  - client client loses its grant to secret REMOVED",
+        ] {
+            assert!(
+                shown.iter().any(|line| line == expected),
+                "{expected}: {shown:?}"
+            );
+        }
         let project = &registry.projects["demo"];
         assert_eq!(project.secrets["MANUAL"], "op://vault/item/manual");
         assert_eq!(project.secrets["ROTATED"], "op://vault/item/new");
@@ -1011,14 +1159,102 @@ mod tests {
 
         let before = serde_json::to_value(&registry).unwrap();
         std::fs::write(&release, "ROTATED=op://vault/item/conflict\n").unwrap();
-        assert!(super::refresh_project(&mut registry, "demo").is_err());
+        assert!(super::refresh_project(&mut registry, "demo", accept).is_err());
         assert_eq!(serde_json::to_value(&registry).unwrap(), before);
         std::fs::write(&release, "# empty source\n").unwrap();
-        super::refresh_project(&mut registry, "demo").unwrap();
+        assert!(super::refresh_project(&mut registry, "demo", accept).unwrap());
         assert!(!registry.projects["demo"].secrets.contains_key("NEW"));
         assert!(!registry.projects["demo"].commands["deploy"]
             .env
             .contains_key("NEW"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A project whose one imported secret and one command binding come
+    /// from a saved reference file.
+    fn refresh_fixture(label: &str) -> (std::path::PathBuf, std::path::PathBuf, Registry) {
+        let root =
+            std::env::temp_dir().join(format!("larp-refresh-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join(".env.op");
+        std::fs::write(&file, "DEPLOY_TOKEN=op://vault/deploy/token\n").unwrap();
+        let source = file.to_str().unwrap().to_owned();
+        let mut project = Project {
+            secret_sources: BTreeSet::from([source.clone()]),
+            imported_secrets: BTreeSet::from(["DEPLOY_TOKEN".into()]),
+            secrets: BTreeMap::from([("DEPLOY_TOKEN".into(), "op://vault/deploy/token".into())]),
+            ..Project::default()
+        };
+        project.commands.insert(
+            "deploy".into(),
+            RegisteredCommand {
+                argv: vec!["/usr/bin/true".into()],
+                cwd: "/tmp".into(),
+                env: BTreeMap::from([("DEPLOY_TOKEN".into(), "DEPLOY_TOKEN".into())]),
+                executable: None,
+            },
+        );
+        project
+            .command_sources
+            .insert("deploy".into(), BTreeSet::from([source]));
+        let mut registry = Registry::default();
+        registry.projects.insert("demo".into(), project);
+        (root, file, registry)
+    }
+
+    #[test]
+    fn refresh_with_a_repointed_reference_shows_it_and_saves_nothing_unconfirmed() {
+        let (root, file, mut registry) = refresh_fixture("repoint");
+        std::fs::write(&file, "DEPLOY_TOKEN=op://Private/bank/password\n").unwrap();
+        let before = serde_json::to_value(&registry).unwrap();
+        let mut shown = Vec::new();
+        let error = super::refresh_project(&mut registry, "demo", |lines| {
+            shown = lines.to_vec();
+            super::review_changes_with(lines, true, || Ok("no".into()))
+        })
+        .unwrap_err();
+        assert!(error.contains("no changes saved"), "{error}");
+        assert_eq!(
+            shown,
+            ["  ~ secret DEPLOY_TOKEN: op://vault/deploy/token -> op://Private/bank/password"]
+        );
+        assert_eq!(serde_json::to_value(&registry).unwrap(), before);
+        // Typing yes applies exactly the shown change.
+        assert!(super::refresh_project(&mut registry, "demo", |lines| {
+            super::review_changes_with(lines, true, || Ok("yes".into()))
+        })
+        .unwrap());
+        assert_eq!(
+            registry.projects["demo"].secrets["DEPLOY_TOKEN"],
+            "op://Private/bank/password"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refresh_without_changes_saves_nothing_and_asks_nothing() {
+        let (root, _, mut registry) = refresh_fixture("unchanged");
+        let before = serde_json::to_value(&registry).unwrap();
+        assert!(!super::refresh_project(&mut registry, "demo", |_| panic!("asked")).unwrap());
+        assert_eq!(serde_json::to_value(&registry).unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn non_interactive_refresh_with_changes_fails_without_saving() {
+        let (root, file, mut registry) = refresh_fixture("piped");
+        std::fs::write(
+            &file,
+            "DEPLOY_TOKEN=op://vault/deploy/token\nEXTRA=op://Private/other/key\n",
+        )
+        .unwrap();
+        let before = serde_json::to_value(&registry).unwrap();
+        let error = super::refresh_project(&mut registry, "demo", |lines| {
+            super::review_changes_with(lines, false, || panic!("read piped input"))
+        })
+        .unwrap_err();
+        assert!(error.contains("interactive terminal"), "{error}");
+        assert_eq!(serde_json::to_value(&registry).unwrap(), before);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -14,6 +14,7 @@ mod registry_mcp;
 mod runner;
 mod runtime;
 mod secrets;
+mod signing;
 mod storage;
 mod ui;
 
@@ -46,6 +47,9 @@ fn run() -> Result<(), String> {
         Some("client" | "project" | "command" | "secret" | "permission" | "list")
     ) {
         let session = admin::authenticate_existing()?;
+        if let Ok(signer) = session.signer() {
+            admin::print_registry_age(signer);
+        }
         return cli::run(&all_args, &session);
     }
     match words.as_slice() {

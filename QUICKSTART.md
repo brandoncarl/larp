@@ -13,7 +13,7 @@ Install with `brew install brandoncarl/tap/larp`. Homebrew downloads a prebuilt 
    SERVICE_PASSWORD=op://Project Dev/Credentials/SERVICE_PASSWORD
    ```
 
-4. **Register the project, client, secrets, and command.** From the project directory, run `larp admin`. The first run asks you to set an admin password. At `larp>` enter:
+4. **Register the project, client, secrets, and command.** From the project directory, run `larp admin`. The first run asks you to set an admin password, then for the name of a 1Password vault. LARP creates a Secure Note named **LARP registry signing key** there; approve the 1Password prompt. `larp start` reads that public key to check that only LARP changed its registry. At `larp>` enter:
 
    ```text
    project add demo --cwd .
@@ -26,11 +26,11 @@ Install with `brew install brandoncarl/tap/larp`. Homebrew downloads a prebuilt 
    exit
    ```
 
-   `command add` prints the absolute executable path it pinned (for example `/bin/pwd`). At the `client add` prompts, enter `codex` and the absolute path to Codex's executable. For a relative reference-file path, confirm the absolute path LARP displays. `command env` binds registered secrets to `check`; its command grant permits use of those bindings without granting the client direct secret access.
+   `command add` prints the absolute executable path it pinned (for example `/bin/pwd`). At the `client add` prompts, enter `codex` and the absolute path to Codex's executable. For a relative reference-file path, confirm the absolute path LARP displays. `command env` lists the bindings it would add and asks you to type `yes`; it binds registered secrets to `check`, and its command grant permits use of those bindings without granting the client direct secret access.
 
    If you do not know the client's executable path, start LARP and connect the client once. The `larp start` terminal shows the path for an unregistered caller and a `client add` command to copy into the admin console. The MCP caller sees only an authorization error.
 
-5. **Connect to secrets.** Run `larp start` in a terminal. Approve the 1Password CLI request and wait for **LARP ready**. Keep this terminal open. LARP loads the registered values into memory; an unreadable reference stops startup and names the project and secret that need attention.
+5. **Connect to secrets.** Run `larp start` in a terminal. Approve the 1Password CLI request and wait for **LARP ready**. LARP reads the registry signing key and your secrets; it will not serve a registry that was edited outside LARP. Restart it after changing the admin password. Keep this terminal open. LARP loads the registered values into memory; an unreadable reference stops startup and names the project and secret that need attention.
 
 6. **Connect the MCP client.** Configure your client to launch the absolute path to `larp mcp`. For Codex:
 
@@ -61,4 +61,4 @@ If LARP is stopped, the MCP connection stays open and tool calls return a retrya
 
 An `exec` grant is separate and allows arbitrary commands in the project. Add it only if that client needs it: `permission add codex exec demo`.
 
-Upgrading from LARP 0.1.8 or earlier? Configuration moves from `~/.config/larp` to `~/.madscience/larp` automatically. Run `command update` for each saved command shown as `UNPINNED` in `command list` to pin its executable.
+Upgrading from LARP 0.1.8 or earlier? Configuration moves from `~/.config/larp` to `~/.madscience/larp` automatically. Run `larp admin` once before `larp start`: it lists every client, command, secret reference, binding, and grant in your existing registry, asks you to confirm, creates the 1Password signing key item, and signs the registry. Then run `command update` for each saved command shown as `UNPINNED` in `command list` to pin its executable.

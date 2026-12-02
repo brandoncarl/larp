@@ -5,6 +5,7 @@ use crate::{
     cli, identity,
     registry::{self, Registry},
     registry_mcp,
+    signing::Verifier,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -33,8 +34,11 @@ pub fn serve(
     pid: i32,
     uid: u32,
     audit: &Audit,
+    verifier: &Verifier,
 ) -> Result<(), String> {
-    serve_with(input, output, |args| register(&args.name, pid, uid, audit))
+    serve_with(input, output, |args| {
+        register(&args.name, pid, uid, audit, verifier)
+    })
 }
 
 fn serve_with(
@@ -108,8 +112,14 @@ fn write_response(output: &mut impl Write, response: &Value) -> Result<(), Strin
         .map_err(|_| "could not flush registration response".into())
 }
 
-fn register(name: &str, pid: i32, uid: u32, audit: &Audit) -> Result<Value, String> {
-    let registry = Registry::load()?;
+fn register(
+    name: &str,
+    pid: i32,
+    uid: u32,
+    audit: &Audit,
+    verifier: &Verifier,
+) -> Result<Value, String> {
+    let registry = load(verifier, audit)?;
     if let Ok((client, _, _)) = identity::identify(pid, uid, &registry) {
         return Ok(json!({"status":"already_registered","client":client}));
     }
@@ -130,9 +140,14 @@ fn register(name: &str, pid: i32, uid: u32, audit: &Audit) -> Result<Value, Stri
                 "Registration declined or timed out. Ask the user before requesting again".into(),
             );
         }
-        let _session = admin::authenticate_existing()?;
+        // The session derives the signing key; it must match the key this
+        // server pinned from 1Password, so a replaced local anchor or
+        // verifier cannot produce a registry the server would accept.
+        let session = admin::authenticate_existing()?;
+        let signer = session.signer()?;
+        verifier.check_signer(signer)?;
         let _writer = crate::storage::lock_registry()?;
-        let mut current = Registry::load()?;
+        let mut current = load(verifier, audit)?;
         if identity::unregistered_process(pid, uid, &current).as_deref() != Some(path.as_str()) {
             return Err("Caller or registration changed during approval; nothing was saved".into());
         }
@@ -143,7 +158,7 @@ fn register(name: &str, pid: i32, uid: u32, audit: &Audit) -> Result<Value, Stri
             );
         }
         identity::identify(pid, uid, &current)?;
-        current.save()?;
+        current.save(signer)?;
         crate::ui::success(&format!(
             "Registered {name} with no permissions. Manage access in larp dash."
         ));
@@ -159,6 +174,16 @@ fn register(name: &str, pid: i32, uid: u32, audit: &Audit) -> Result<Value, Stri
     event.executable = Some(&path);
     audit.record(&event)?;
     result
+}
+
+fn load(verifier: &Verifier, audit: &Audit) -> Result<Registry, String> {
+    crate::runtime::load_verified(verifier, audit, "-", "registration", None).inspect_err(
+        |message| {
+            if crate::signing::rejection_code(message).is_some() {
+                crate::ui::error(message);
+            }
+        },
+    )
 }
 
 fn confirm(name: &str, path: &str, identity: &str) -> Result<bool, String> {

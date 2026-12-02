@@ -3,6 +3,7 @@ use crate::{
     limits,
     registry::Registry,
     runner::Runner,
+    signing,
 };
 use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
@@ -116,11 +117,13 @@ pub fn serve<R: BufRead, W: Write>(
     audit: Option<&Audit>,
     identity: &str,
 ) -> Result<(), String> {
-    serve_inner(input, output, runner, client_name, audit, identity, || {
+    serve_inner(input, output, runner, client_name, audit, identity, |_| {
         Ok(None)
     })
 }
 
+/// Serve with a registry reload before every tool call. `refresh` receives
+/// the request ID and must return only a verified registry.
 pub fn serve_live<R: BufRead, W: Write>(
     input: R,
     output: W,
@@ -128,9 +131,10 @@ pub fn serve_live<R: BufRead, W: Write>(
     client_name: &str,
     audit: Option<&Audit>,
     identity: &str,
+    mut refresh: impl FnMut(&str) -> Result<Registry, String>,
 ) -> Result<(), String> {
-    serve_inner(input, output, runner, client_name, audit, identity, || {
-        Registry::load().map(Some)
+    serve_inner(input, output, runner, client_name, audit, identity, |id| {
+        refresh(id).map(Some)
     })
 }
 
@@ -141,7 +145,7 @@ fn serve_inner<R: BufRead, W: Write>(
     client_name: &str,
     audit: Option<&Audit>,
     identity: &str,
-    mut refresh: impl FnMut() -> Result<Option<Registry>, String>,
+    mut refresh: impl FnMut(&str) -> Result<Option<Registry>, String>,
 ) -> Result<(), String> {
     let original_client = runner
         .registry
@@ -223,12 +227,23 @@ fn serve_inner<R: BufRead, W: Write>(
                 &json!({"jsonrpc":"2.0","id":id,"result":tool_catalog()}),
             )?,
             "tools/call" => {
-                let refreshed = match refresh().and_then(|registry| {
+                let refreshed = match refresh(&request_id).and_then(|registry| {
                     registry
                         .map(|registry| runner.with_registry(registry))
                         .transpose()
                 }) {
                     Ok(refreshed) => refreshed,
+                    Err(message) if signing::rejection_code(&message).is_some() => {
+                        respond(
+                            &mut output,
+                            &json!({"jsonrpc":"2.0","id":id,"error":{
+                                "code":-32006,
+                                "message":crate::ui::error_text(&message),
+                                "data":{"requestId":request_id,"errorCode":signing::rejection_code(&message)}
+                            }}),
+                        )?;
+                        continue;
+                    }
                     Err(_) => {
                         error(
                             &mut output,
@@ -526,6 +541,46 @@ mod tests {
     use std::os::unix::fs::DirBuilderExt;
 
     #[test]
+    fn rejected_registry_denies_tool_calls_with_a_stable_code() {
+        let input = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"command","arguments":{"project":"demo","name":"inspect"}}}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        let runner = dummy();
+        let mut output = Vec::new();
+        serve_inner(
+            Cursor::new(input),
+            &mut output,
+            &runner,
+            "test",
+            None,
+            "path-only",
+            |_| Err(crate::signing::INVALID.into()),
+        )
+        .unwrap();
+        let response: Value = serde_json::from_slice(
+            output
+                .split(|byte| *byte == b'\n')
+                .rfind(|line| !line.is_empty())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(response["id"], 2);
+        assert_eq!(response["error"]["code"], -32006);
+        assert_eq!(
+            response["error"]["data"]["errorCode"],
+            "REGISTRY_SIGNATURE_INVALID"
+        );
+        assert!(!String::from_utf8(output).unwrap().contains("exit status"));
+    }
+
+    #[test]
     fn returns_redacted_command_logs_over_mcp() {
         let path = reference_file("API_KEY=op://dummy/item/field\n");
         let input = [
@@ -737,7 +792,7 @@ mod tests {
             "test",
             None,
             "path-only",
-            || Ok(snapshots.next()),
+            |_| Ok(snapshots.next()),
         )
         .unwrap();
         let responses: Vec<Value> = output

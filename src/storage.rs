@@ -1,4 +1,4 @@
-//! Private local files for registry metadata and the admin password verifier.
+//! Private local files for registry metadata, its signature, and the admin password verifier.
 use rand_core::{OsRng, RngCore};
 use std::ffi::CStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -8,7 +8,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-const REGISTRY_FILE: &str = "registry.json";
+pub(crate) const REGISTRY_FILE: &str = "registry.json";
+pub(crate) const SIGNATURE_FILE: &str = "registry.sig";
+pub(crate) const ANCHOR_FILE: &str = "signing.json";
+pub(crate) const HIGH_WATER_FILE: &str = "registry.counter";
 const ADMIN_FILE: &str = "admin.phc";
 const LOCK_FILE: &str = "registry.lock";
 const AUDIT_FILES: [&str; 5] = [
@@ -115,7 +118,7 @@ fn check_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn read_at(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn read_at(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
     let path = dir.join(name);
     let mut file = match OpenOptions::new()
         .read(true)
@@ -147,7 +150,7 @@ fn read_at(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes))
 }
 
-fn write_at(dir: &Path, name: &str, bytes: &[u8], replace: bool) -> Result<(), String> {
+pub(crate) fn write_at(dir: &Path, name: &str, bytes: &[u8], replace: bool) -> Result<(), String> {
     if bytes.is_empty() || bytes.len() > MAX_BYTES {
         return Err("invalid LARP data size".into());
     }
@@ -195,7 +198,9 @@ fn write_at(dir: &Path, name: &str, bytes: &[u8], replace: bool) -> Result<(), S
 }
 
 fn migrate_at(new: &Path, old: &Path) -> Result<(), String> {
-    for name in [REGISTRY_FILE, ADMIN_FILE] {
+    // The registry and its signature are migrated together, before the verifier
+    // and anchor, so a conflict stops before a mismatched pair is created.
+    for name in [REGISTRY_FILE, SIGNATURE_FILE, ANCHOR_FILE, ADMIN_FILE] {
         let Some(mut old_bytes) = read_at(old, name)? else {
             continue;
         };
@@ -310,11 +315,21 @@ fn write(name: &str, bytes: &[u8]) -> Result<(), String> {
     write_at(&private_dir()?, name, bytes, true)
 }
 
-pub fn load_registry() -> Result<Option<Vec<u8>>, String> {
-    read(REGISTRY_FILE)
+/// Replace the registry and then its detached signature. Callers hold the
+/// registry lock; readers retry when they observe a half-written pair.
+pub(crate) fn save_registry_signed_at(
+    dir: &Path,
+    registry: &[u8],
+    signature: &[u8],
+) -> Result<(), String> {
+    write_at(dir, REGISTRY_FILE, registry, true)?;
+    write_at(dir, SIGNATURE_FILE, signature, true)
 }
-pub fn save_registry(bytes: &[u8]) -> Result<(), String> {
-    write(REGISTRY_FILE, bytes)
+pub fn load_anchor() -> Result<Option<Vec<u8>>, String> {
+    read(ANCHOR_FILE)
+}
+pub fn save_anchor(bytes: &[u8]) -> Result<(), String> {
+    write(ANCHOR_FILE, bytes)
 }
 pub fn load_admin() -> Result<Option<Vec<u8>>, String> {
     read(ADMIN_FILE)
@@ -340,7 +355,10 @@ pub(crate) fn test_dir(label: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{migrate_at, private_dir_in, read_at, write_at, ADMIN_FILE, REGISTRY_FILE};
+    use super::{
+        migrate_at, private_dir_in, read_at, write_at, ADMIN_FILE, ANCHOR_FILE, REGISTRY_FILE,
+        SIGNATURE_FILE,
+    };
     use rand_core::{OsRng, RngCore};
     use std::fs::{self, DirBuilder};
     use std::os::unix::fs::symlink;
@@ -418,6 +436,8 @@ mod tests {
         fs::create_dir_all(older.parent().unwrap()).unwrap();
         DirBuilder::new().mode(0o700).create(&older).unwrap();
         write_at(&dot_config, REGISTRY_FILE, b"registry", false).unwrap();
+        write_at(&dot_config, SIGNATURE_FILE, b"signature", false).unwrap();
+        write_at(&dot_config, ANCHOR_FILE, b"anchor", false).unwrap();
         private_file(&dot_config.join("audit.jsonl"), b"{}\n");
         private_file(&dot_config.join("registry.lock"), b"");
         write_at(&older, ADMIN_FILE, b"verifier", false).unwrap();
@@ -431,6 +451,11 @@ mod tests {
             );
         }
         assert_eq!(read_at(&new, REGISTRY_FILE).unwrap().unwrap(), b"registry");
+        assert_eq!(
+            read_at(&new, SIGNATURE_FILE).unwrap().unwrap(),
+            b"signature"
+        );
+        assert_eq!(read_at(&new, ANCHOR_FILE).unwrap().unwrap(), b"anchor");
         assert_eq!(read_at(&new, ADMIN_FILE).unwrap().unwrap(), b"verifier");
         assert_eq!(fs::read(new.join("audit.jsonl")).unwrap(), b"{}\n");
         assert!(!dot_config.exists());

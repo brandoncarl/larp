@@ -11,8 +11,10 @@ const IDLE: Duration = Duration::from_secs(15 * 60);
 const MAX_BODY: usize = 16 * 1024;
 
 pub fn start() -> Result<(), String> {
-    let _session = admin::authenticate_existing()?;
-    Registry::load()?;
+    // The session keeps only the derived signing key, not the password.
+    let session = admin::authenticate_existing()?;
+    Registry::load(session.signer()?)?;
+    admin::print_registry_age(session.signer()?);
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| "could not start dashboard")?;
     listener
         .set_nonblocking(true)
@@ -40,7 +42,7 @@ pub fn start() -> Result<(), String> {
                     if request.path.starts_with("/api/") {
                         activity = Instant::now();
                     }
-                    route(&request)
+                    route(&request, &session)
                 });
                 let (status, kind, body) = match result {
                     Ok(reply) => reply,
@@ -172,7 +174,11 @@ fn authorize(request: &Request, host: &str, token: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn route(request: &Request) -> Result<(u16, &'static str, String), String> {
+fn route(
+    request: &Request,
+    session: &admin::AdminSession,
+) -> Result<(u16, &'static str, String), String> {
+    let signer = session.signer()?;
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/") => Ok((
             200,
@@ -182,15 +188,15 @@ fn route(request: &Request) -> Result<(u16, &'static str, String), String> {
         ("GET", "/api/state") => Ok((
             200,
             "application/json",
-            state(&Registry::load()?).to_string(),
+            state(&Registry::load(signer)?).to_string(),
         )),
         ("POST", "/api/change") => {
             let change: Change =
                 serde_json::from_slice(&request.body).map_err(|_| "invalid dashboard change")?;
             let _writer = crate::storage::lock_registry()?;
-            let mut registry = Registry::load()?;
+            let mut registry = Registry::load(signer)?;
             apply(&mut registry, change)?;
-            registry.save()?;
+            registry.save(signer)?;
             Ok((200, "application/json", state(&registry).to_string()))
         }
         _ => Ok((

@@ -38,6 +38,16 @@ pub fn error_text(message: &str) -> String {
     }
 }
 
+/// A prominent warning block for possible tampering.
+pub fn warning(lines: &[String]) {
+    let rule = paint(&"!".repeat(72), "1;31");
+    println!("{rule}");
+    for line in lines {
+        println!("{} {line}", paint("!", "1;31"));
+    }
+    println!("{rule}");
+}
+
 pub fn note(message: &str) {
     println!("{} {message}", paint("→", "1;36"));
 }

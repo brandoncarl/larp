@@ -1,8 +1,11 @@
-use std::ffi::OsStr;
+use serde_json::Value;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use zeroize::{Zeroize, Zeroizing};
+
+const ITEM_TITLE: &str = "LARP registry signing key";
 
 /// The code requirement every `op` binary must satisfy before LARP runs it:
 /// the 1Password CLI's identifier, signed with a Developer ID Application
@@ -13,6 +16,9 @@ const OP_SIGNER: &str = "1Password (AgileBits Inc., team 2BUA8C4S2C)";
 /// Largest `op` output LARP accepts. Preallocated so a secret is never left
 /// behind in a freed, unzeroized buffer by a reallocation.
 const OUTPUT_LIMIT: usize = 64 * 1024;
+/// Largest item listing LARP accepts. Listings hold titles and IDs, not
+/// secret values, and a vault can hold many items.
+const LIST_LIMIT: usize = 8 * 1024 * 1024;
 
 /// The `op` found on PATH the first time LARP needed it. Later runs reuse this
 /// location (not a new PATH search) but resolve and verify it again each time,
@@ -126,6 +132,12 @@ impl OpCli {
         child.resume()?;
         child.finish(limit)
     }
+}
+
+/// Confirm that the `op` LARP would run is the genuine 1Password CLI, without
+/// running it. Returns the detailed refusal if it is not.
+pub fn check_cli() -> Result<(), String> {
+    OpCli::locate()?.verified_path().map(|_| ())
 }
 
 /// First `op` that is an executable file in an absolute PATH directory. The
@@ -349,14 +361,133 @@ fn read_with(op: &OpCli, reference: &str) -> Result<Zeroizing<String>, String> {
     Ok(Zeroizing::new(value))
 }
 
+/// Create a Secure Note holding the registry public key. Returns the vault
+/// and item IDs so the stored reference does not depend on renamable names.
+pub fn create_signing_item(vault: &str, public_key: &str) -> Result<(String, String), String> {
+    create_signing_item_with(&OpCli::locate()?, vault, public_key)
+}
+
+fn create_signing_item_with(
+    op: &OpCli,
+    vault: &str,
+    public_key: &str,
+) -> Result<(String, String), String> {
+    let field = OsString::from(format!("{}[text]={public_key}", crate::signing::FIELD));
+    let mut args = [
+        "item",
+        "create",
+        "--category",
+        "Secure Note",
+        "--title",
+        ITEM_TITLE,
+        "--vault",
+        vault,
+        "--format",
+        "json",
+    ]
+    .map(OsStr::new)
+    .to_vec();
+    args.push(&field);
+    let output = op.run(&args, true)?;
+    if !output.success {
+        return Err(
+            "1Password CLI could not create the signing key item; check the vault name and approval prompt"
+                .into(),
+        );
+    }
+    let item: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "1Password CLI returned an unexpected item")?;
+    let item_id = item["id"].as_str().unwrap_or_default();
+    let vault_id = item["vault"]["id"].as_str().unwrap_or_default();
+    if !crate::signing::op_id(item_id) || !crate::signing::op_id(vault_id) {
+        return Err("1Password CLI returned an unexpected item".into());
+    }
+    Ok((vault_id.to_owned(), item_id.to_owned()))
+}
+
+/// IDs of the items in `vault` titled like the signing key item. Any failure
+/// is an error, never an empty answer, so a lost trust anchor cannot pass for
+/// a first-time setup.
+pub fn find_signing_items(vault: &str) -> Result<Vec<String>, String> {
+    find_signing_items_with(&OpCli::locate()?, vault)
+}
+
+pub(crate) fn find_signing_items_with(op: &OpCli, vault: &str) -> Result<Vec<String>, String> {
+    let args = [
+        "item",
+        "list",
+        "--vault",
+        vault,
+        "--categories",
+        "Secure Note",
+        "--format",
+        "json",
+    ]
+    .map(OsStr::new);
+    let output = op.run_limited(&args, true, LIST_LIMIT)?;
+    if !output.success {
+        return Err(
+            "1Password CLI could not list the vault to check for an existing signing key item; check the vault name and approval prompt"
+                .into(),
+        );
+    }
+    if output.stdout.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Vec::new());
+    }
+    let items: Vec<Value> = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "1Password CLI returned an unexpected item list")?;
+    Ok(items
+        .iter()
+        .filter(|item| item["title"].as_str() == Some(ITEM_TITLE))
+        .map(|item| item["id"].as_str().unwrap_or("unknown").to_owned())
+        .collect())
+}
+
+/// Replace the public key in the anchored item after a password change.
+pub fn update_signing_item(vault: &str, item: &str, public_key: &str) -> Result<(), String> {
+    update_signing_item_with(&OpCli::locate()?, vault, item, public_key)
+}
+
+fn update_signing_item_with(
+    op: &OpCli,
+    vault: &str,
+    item: &str,
+    public_key: &str,
+) -> Result<(), String> {
+    let field = OsString::from(format!("{}[text]={public_key}", crate::signing::FIELD));
+    let mut args = ["item", "edit", item, "--vault", vault, "--format", "json"]
+        .map(OsStr::new)
+        .to_vec();
+    args.push(&field);
+    let output = op.run(&args, false)?;
+    if !output.success {
+        return Err(
+            "1Password CLI could not update the signing key item; nothing was changed".into(),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{find_on_path, read_with, spawn_suspended, OpCli, OP_REQUIREMENT};
+    use super::{
+        create_signing_item_with, find_on_path, find_signing_items_with, read_with,
+        spawn_suspended, update_signing_item_with, OpCli, OP_REQUIREMENT,
+    };
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
     impl OpCli {
+        /// A stub `op` run through the same launcher without signature checks.
+        pub(crate) fn stub(path: &Path) -> Self {
+            Self {
+                located: path.to_owned(),
+                requirement: OP_REQUIREMENT,
+                verify: false,
+            }
+        }
+
         /// A verified launcher with a caller-chosen requirement.
         fn checked(path: &Path, requirement: &'static str) -> Self {
             Self {
@@ -381,6 +512,85 @@ pub(crate) mod tests {
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         path
+    }
+
+    #[test]
+    fn creates_and_updates_the_anchor_item_through_a_fake_op() {
+        let dir = crate::storage::test_dir("fake-op");
+        let op = fake_op(
+            &dir,
+            r#"{"id":"abc123item","vault":{"id":"def456vault","name":"Private"}}"#,
+            0,
+        );
+        let ids =
+            create_signing_item_with(&OpCli::stub(&op), "Private", "larp-ed25519:KEY").unwrap();
+        assert_eq!(ids, ("def456vault".into(), "abc123item".into()));
+        let args = std::fs::read_to_string(dir.join("args")).unwrap();
+        assert!(args.contains("Secure Note\n"));
+        assert!(args.contains("--vault\nPrivate\n"));
+        assert!(args.contains("public_key[text]=larp-ed25519:KEY\n"));
+
+        let op = fake_op(&dir, "{}", 0);
+        update_signing_item_with(
+            &OpCli::stub(&op),
+            "def456vault",
+            "abc123item",
+            "larp-ed25519:NEW",
+        )
+        .unwrap();
+        let args = std::fs::read_to_string(dir.join("args")).unwrap();
+        assert!(args.starts_with("item\nedit\nabc123item\n--vault\ndef456vault\n"));
+        assert!(args.contains("public_key[text]=larp-ed25519:NEW\n"));
+
+        let op = fake_op(&dir, "secret-value", 0);
+        assert_eq!(
+            read_with(&OpCli::stub(&op), "op://v/i/f").unwrap().as_str(),
+            "secret-value"
+        );
+        let args = std::fs::read_to_string(dir.join("args")).unwrap();
+        assert_eq!(args, "read\n--no-newline\nop://v/i/f\n");
+
+        let op = fake_op(&dir, r#"{"id":"../evil","vault":{"id":"v"}}"#, 0);
+        assert!(create_signing_item_with(&OpCli::stub(&op), "Private", "k").is_err());
+        let op = fake_op(&dir, "", 1);
+        assert!(create_signing_item_with(&OpCli::stub(&op), "Private", "k").is_err());
+        assert!(update_signing_item_with(&OpCli::stub(&op), "v", "i", "k").is_err());
+        assert!(read_with(&OpCli::stub(&op), "op://v/i/f").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn finds_existing_signing_items_by_title_through_a_fake_op() {
+        let dir = crate::storage::test_dir("fake-op-list");
+        let op = fake_op(
+            &dir,
+            r#"[{"id":"a1","title":"Notes"},{"id":"b2","title":"LARP registry signing key"}]"#,
+            0,
+        );
+        assert_eq!(
+            find_signing_items_with(&OpCli::stub(&op), "Private").unwrap(),
+            ["b2"]
+        );
+        let args = std::fs::read_to_string(dir.join("args")).unwrap();
+        assert_eq!(
+            args,
+            "item\nlist\n--vault\nPrivate\n--categories\nSecure Note\n--format\njson\n"
+        );
+        for (stdout, found) in [("[]", 0), ("", 0), (r#"[{"id":"a1","title":"Notes"}]"#, 0)] {
+            let op = fake_op(&dir, stdout, 0);
+            assert_eq!(
+                find_signing_items_with(&OpCli::stub(&op), "Private")
+                    .unwrap()
+                    .len(),
+                found
+            );
+        }
+        // A failed or garbled lookup is an error, not "no item".
+        let op = fake_op(&dir, "[]", 1);
+        assert!(find_signing_items_with(&OpCli::stub(&op), "Private").is_err());
+        let op = fake_op(&dir, "not json", 0);
+        assert!(find_signing_items_with(&OpCli::stub(&op), "Private").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,11 +1,12 @@
 use crate::{
-    audit::Audit,
+    audit::{Audit, Event},
     identity,
     limits::{self, Counter},
     registration,
     registry::Registry,
     registry_mcp,
     runner::Runner,
+    signing::{self, Verifier},
 };
 use serde_json::{json, Value};
 use std::fs::{self, DirBuilder, Permissions};
@@ -139,12 +140,22 @@ pub fn start(timeout: Duration) -> Result<(), String> {
     let _cleanup = SocketCleanup::new(path.clone())?;
     fs::set_permissions(&path, Permissions::from_mode(0o600))
         .map_err(|_| "could not protect LARP socket")?;
-    let registry = Registry::load()?;
+    let audit = Arc::new(Audit::new()?);
+    let verifier = Arc::new(Verifier::new(
+        crate::storage::config_dir()?,
+        Box::new(crate::secrets::read),
+    ));
     crate::ui::start_banner();
     crate::ui::start_waiting();
     let _ = io::stdout().flush();
+    // Pin the signing key from 1Password before trusting any registry bytes.
+    if let Err(error) = verifier.pin_from_anchor() {
+        audit_rejection(&audit, "-", "server", None, signing::ANCHOR_UNAVAILABLE);
+        // Name a refused (unsigned or foreign) `op` instead of the generic code.
+        return Err(crate::secrets::check_cli().err().unwrap_or(error));
+    }
+    let registry = load_verified(&verifier, &audit, "-", "server", None)?;
     let runner = Arc::new(Runner::load(registry, timeout)?);
-    let audit = Arc::new(Audit::new()?);
     crate::ui::start_ready(runner.secret_count());
     for connection in listener.incoming() {
         let mut stream = connection.map_err(|_| "LARP socket accept failed")?;
@@ -159,9 +170,10 @@ pub fn start(timeout: Duration) -> Result<(), String> {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let runner = Arc::clone(&runner);
         let audit = Arc::clone(&audit);
+        let verifier = Arc::clone(&verifier);
         thread::spawn(move || {
             let _permit = permit;
-            match serve_connection(stream, &runner, &audit) {
+            match serve_connection(stream, &runner, &audit, &verifier) {
                 Ok(()) => {}
                 Err(error) => crate::ui::error(&error),
             }
@@ -170,7 +182,53 @@ pub fn start(timeout: Duration) -> Result<(), String> {
     Ok(())
 }
 
-fn serve_connection(stream: UnixStream, runner: &Runner, audit: &Audit) -> Result<(), String> {
+/// Record a registry verification failure. Fail-closed callers deny the
+/// request and print the returned message in the server terminal.
+fn audit_rejection(
+    audit: &Audit,
+    client: &str,
+    identity: &str,
+    request_id: Option<&str>,
+    message: &str,
+) {
+    let mut event = Event::now(client, identity, None, "registry", "denied");
+    event.request_id = request_id.map(str::to_owned);
+    event.error_code = Some(signing::rejection_code(message).unwrap_or("REGISTRY_UNAVAILABLE"));
+    event.reason = Some(message);
+    if audit.record(&event).is_err() {
+        crate::ui::error("Audit unavailable while rejecting the registry");
+    }
+}
+
+/// Load the registry through the pinned-key verifier, auditing rejections.
+pub(crate) fn load_verified(
+    verifier: &Verifier,
+    audit: &Audit,
+    client: &str,
+    identity: &str,
+    request_id: Option<&str>,
+) -> Result<Registry, String> {
+    verifier.load().inspect_err(|message| {
+        if signing::rejection_code(message).is_some() {
+            audit_rejection(audit, client, identity, request_id, message);
+        }
+    })
+}
+
+fn rejection_line(message: &str, request_id: Option<&str>) -> String {
+    let code = signing::rejection_code(message).unwrap_or("REGISTRY_UNAVAILABLE");
+    match request_id {
+        Some(id) => format!("Registry rejected · {code} · {message} · request {id}"),
+        None => format!("Registry rejected · {code} · {message}"),
+    }
+}
+
+fn serve_connection(
+    stream: UnixStream,
+    runner: &Runner,
+    audit: &Audit,
+    verifier: &Verifier,
+) -> Result<(), String> {
     let uid = peer_uid(&stream)?;
     if uid != unsafe { libc::geteuid() } {
         return Err("LARP socket peer is not this user".into());
@@ -185,12 +243,20 @@ fn serve_connection(stream: UnixStream, runner: &Runner, audit: &Audit) -> Resul
     };
     let bridge_pid = pid.ok_or("could not verify bridge process PID")?;
     if preface.get("registration").and_then(Value::as_bool) == Some(true) {
-        return registration::serve(reader, stream, bridge_pid, uid, audit);
+        return registration::serve(reader, stream, bridge_pid, uid, audit, verifier);
     }
     stream
         .set_read_timeout(None)
         .map_err(|_| "could not clear MCP handshake timeout")?;
-    let current_registry = Registry::load().map_err(|_| "Could not load client registrations")?;
+    let current_registry = match load_verified(verifier, audit, "-", "unverified", None) {
+        Ok(registry) => registry,
+        Err(error) if signing::rejection_code(&error).is_some() => {
+            let mut stream = stream;
+            let _ = stream.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{\"code\":-32006,\"message\":\"LARP registry failed signature verification\"}}\n");
+            return Err(rejection_line(&error, None));
+        }
+        Err(_) => return Err("Could not load client registrations".into()),
+    };
     let (client_name, identity_label, _) = match identity::identify(
         bridge_pid,
         uid,
@@ -216,6 +282,7 @@ fn serve_connection(stream: UnixStream, runner: &Runner, audit: &Audit) -> Resul
             return Err(error);
         }
     };
+    let refresh_client = client_name.clone();
     registry_mcp::serve_live(
         reader,
         stream,
@@ -223,6 +290,20 @@ fn serve_connection(stream: UnixStream, runner: &Runner, audit: &Audit) -> Resul
         &client_name,
         Some(audit),
         identity_label,
+        |request_id| {
+            load_verified(
+                verifier,
+                audit,
+                &refresh_client,
+                identity_label,
+                Some(request_id),
+            )
+            .inspect_err(|message| {
+                if signing::rejection_code(message).is_some() {
+                    crate::ui::error(&rejection_line(message, Some(request_id)));
+                }
+            })
+        },
     )
     .map_err(|error| match error.as_str() {
         "invalid MCP request" | "MCP request exceeded size limit" => "Invalid MCP request".into(),
@@ -469,6 +550,12 @@ fn bridge_request(
                 retryable: false,
             });
         }
+        if handshake_error == Some(-32006) {
+            return Err(BridgeError {
+                message: "LARP registry failed signature verification; ask the user to review it with larp admin",
+                retryable: false,
+            });
+        }
         if handshake_error == Some(-32005) {
             return Err(BridgeError {
                 message: "Could not refresh registered secrets; check LARP and retry",
@@ -534,6 +621,31 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::thread;
+
+    #[test]
+    fn registry_rejection_is_audited_with_its_code() {
+        let directory = crate::storage::test_dir("runtime-audit");
+        let audit = crate::audit::Audit::in_dir(directory.clone(), 64 * 1024);
+        let registry = directory.join("registry");
+        std::fs::DirBuilder::new().create(&registry).unwrap();
+        crate::storage::write_at(
+            &registry,
+            crate::storage::REGISTRY_FILE,
+            br#"{"version":1,"clients":{"agent":{"process":"/bin/agent","commands":[],"secrets":[],"exec":["demo"]}},"projects":{}}"#,
+            true,
+        )
+        .unwrap();
+        let verifier = crate::signing::Verifier::new(registry, Box::new(|_| panic!("no anchor")));
+        let error = super::load_verified(&verifier, &audit, "-", "unverified", Some("abc"))
+            .err()
+            .unwrap();
+        assert_eq!(error, crate::signing::UNSIGNED);
+        let records = fs::read_to_string(directory.join("audit.jsonl")).unwrap();
+        assert!(records.contains("\"errorCode\":\"REGISTRY_UNSIGNED\""));
+        assert!(records.contains("\"requestId\":\"abc\""));
+        assert!(records.contains("\"decision\":\"denied\""));
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[derive(Clone)]
     struct Output(Arc<Mutex<Vec<u8>>>);

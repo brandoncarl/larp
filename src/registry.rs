@@ -1,3 +1,4 @@
+use crate::signing::{self, RegistrySigner};
 use crate::storage;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,6 +12,9 @@ pub struct Registry {
     version: u32,
     pub clients: BTreeMap<String, Client>,
     pub projects: BTreeMap<String, Project>,
+    /// Signature counter of the file this was loaded from; not serialized.
+    #[serde(skip)]
+    pub(crate) counter: u64,
 }
 
 fn version_one() -> u32 {
@@ -23,6 +27,7 @@ impl Default for Registry {
             version: 1,
             clients: BTreeMap::new(),
             projects: BTreeMap::new(),
+            counter: 0,
         }
     }
 }
@@ -135,25 +140,58 @@ impl Registry {
         Ok(())
     }
 
-    pub fn load() -> Result<Self, String> {
-        let Some(mut bytes) = storage::load_registry()? else {
-            return Ok(Self::default());
-        };
-        let result: Result<Self, String> =
-            serde_json::from_slice(&bytes).map_err(|_| "invalid LARP registry".to_string());
-        bytes.zeroize();
-        let registry = result?;
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let registry: Self = serde_json::from_slice(bytes).map_err(|error| {
+            // Name an unknown field, such as one written by an unreleased
+            // build, instead of ignoring it or reporting a bare parse error.
+            match unknown_field(&error.to_string()) {
+                Some(field) => format!("invalid LARP registry: unsupported field `{field}`"),
+                None => "invalid LARP registry".to_string(),
+            }
+        })?;
         if registry.version != 1 {
             return Err("unsupported LARP registry version".into());
         }
         Ok(registry)
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        let mut bytes = serde_json::to_vec(self).map_err(|_| "could not encode LARP registry")?;
-        let result = storage::save_registry(&bytes);
+    pub fn is_empty(&self) -> bool {
+        self.clients.is_empty() && self.projects.is_empty()
+    }
+
+    /// Load for editing, verified with the admin session's derived key.
+    pub fn load(signer: &RegistrySigner) -> Result<Self, String> {
+        signing::load_for_admin(&storage::config_dir()?, signer)
+    }
+
+    /// Load without verification, only to show an administrator what an
+    /// unsigned or unverifiable registry contains before adopting it.
+    pub fn load_unverified(dir: &Path) -> Result<Option<Self>, String> {
+        let Some(mut bytes) = storage::read_at(dir, storage::REGISTRY_FILE)? else {
+            return Ok(None);
+        };
+        let result = Self::from_bytes(&bytes);
         bytes.zeroize();
-        result
+        result.map(Some)
+    }
+
+    pub fn save(&mut self, signer: &RegistrySigner) -> Result<(), String> {
+        self.save_at(&storage::config_dir()?, signer)
+    }
+
+    /// Sign and write the registry with its detached signature. Callers hold
+    /// the registry lock.
+    pub fn save_at(&mut self, dir: &Path, signer: &RegistrySigner) -> Result<(), String> {
+        let counter = signing::next_counter(self.counter, signing::high_water(dir)?)?;
+        let mut bytes = serde_json::to_vec(self).map_err(|_| "could not encode LARP registry")?;
+        let result = signer
+            .sign(counter, &bytes)
+            .and_then(|signature| storage::save_registry_signed_at(dir, &bytes, &signature));
+        bytes.zeroize();
+        result?;
+        signing::record_high_water(dir, counter)?;
+        self.counter = counter;
+        Ok(())
     }
 
     pub fn client_for_process(&self, path: &str) -> Option<(&str, &Client)> {
@@ -242,6 +280,14 @@ pub fn absolute_path(value: &str) -> Result<(), String> {
     }
 }
 
+fn unknown_field(message: &str) -> Option<&str> {
+    let field = message.strip_prefix("unknown field `")?.split('`').next()?;
+    (!field.is_empty()
+        && field.len() <= 64
+        && field.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+    .then_some(field)
+}
+
 pub fn env_name(value: &str) -> Result<(), String> {
     let mut chars = value.chars();
     if !matches!(chars.next(), Some('A'..='Z' | '_'))
@@ -316,6 +362,32 @@ mod tests {
                 .unwrap()
                 .0,
             "wide"
+        );
+    }
+
+    #[test]
+    fn registry_with_secret_mode_or_minter_fields_fails_to_load() {
+        let base = r#"{"cwd":"/tmp","commands":{},"secrets":{"TOKEN":"op://Vault/Item/Field"}"#;
+        let plain = format!(r#"{{"version":1,"clients":{{}},"projects":{{"demo":{base}}}}}}}"#);
+        assert!(Registry::from_bytes(plain.as_bytes()).is_ok());
+        for (field, value) in [
+            ("secret_modes", r#"{"TOKEN":{"kind":"plaintext"}}"#),
+            ("minters", "{}"),
+            ("command_minters", "{}"),
+        ] {
+            let saved = format!(
+                r#"{{"version":1,"clients":{{}},"projects":{{"demo":{base},"{field}":{value}}}}}}}"#
+            );
+            assert_eq!(
+                Registry::from_bytes(saved.as_bytes()).err().unwrap(),
+                format!("invalid LARP registry: unsupported field `{field}`")
+            );
+        }
+        assert_eq!(
+            Registry::from_bytes(br#"{"version":1,"projects":"#)
+                .err()
+                .unwrap(),
+            "invalid LARP registry"
         );
     }
 
