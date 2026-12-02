@@ -264,7 +264,7 @@ fn adoption_summary(registry: &Registry) -> String {
             lines.push(format!(
                 "    command {name}: {} [{}] in {}",
                 shlex::try_join(command.argv.iter().map(String::as_str)).unwrap_or_default(),
-                command.executable.as_deref().unwrap_or("UNPINNED"),
+                command.executable,
                 command.cwd
             ));
             lines.push(format!(
@@ -503,7 +503,7 @@ mod tests {
                 argv: vec!["make".into(), "deploy".into()],
                 cwd: "/work/demo/app".into(),
                 env: BTreeMap::from([("DEPLOY_TOKEN".into(), "DEPLOY_TOKEN".into())]),
-                executable: Some("/usr/bin/make".into()),
+                executable: "/usr/bin/make".into(),
             },
         );
         registry.projects.insert("demo".into(), project);

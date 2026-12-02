@@ -88,9 +88,8 @@ pub struct RegisteredCommand {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     /// Absolute executable path resolved at `command add`/`update`, as found
-    /// on PATH (not canonicalized). Commands saved before pinning omit it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub executable: Option<String>,
+    /// on PATH (not canonicalized). Runs use it without searching.
+    pub executable: String,
 }
 
 impl Registry {
@@ -142,6 +141,9 @@ impl Registry {
 
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let registry: Self = serde_json::from_slice(bytes).map_err(|error| {
+            if let Some(message) = older_shape(bytes) {
+                return message;
+            }
             // Name an unknown field, such as one written by an unreleased
             // build, instead of ignoring it or reporting a bare parse error.
             match unknown_field(&error.to_string()) {
@@ -280,6 +282,22 @@ pub fn absolute_path(value: &str) -> Result<(), String> {
     }
 }
 
+/// Name the first entry saved in a shape only older LARP versions wrote,
+/// so a registry this version cannot load says what to fix.
+fn older_shape(bytes: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    for (project_name, project) in value.get("projects")?.as_object()? {
+        for (name, command) in project.get("commands")?.as_object()? {
+            if command.get("executable").is_none() {
+                return Some(format!(
+                    "invalid LARP registry: command {project_name}/{name} was saved by an older LARP without a pinned executable, which this version no longer runs. Remove it from registry.json and register it again with 'command add {project_name} {name} ...' in larp admin, which will ask you to review and re-sign the registry"
+                ));
+            }
+        }
+    }
+    None
+}
+
 fn unknown_field(message: &str) -> Option<&str> {
     let field = message.strip_prefix("unknown field `")?.split('`').next()?;
     (!field.is_empty()
@@ -392,6 +410,14 @@ mod tests {
     }
 
     #[test]
+    fn command_without_pinned_executable_fails_to_load_by_name() {
+        let old = r#"{"version":1,"clients":{},"projects":{"demo":{"cwd":"/tmp","commands":{"check":{"argv":["pwd"],"cwd":"/tmp","executable":"/bin/pwd"},"build":{"argv":["make"],"cwd":"/tmp"}},"secrets":{}}}}"#;
+        let error = Registry::from_bytes(old.as_bytes()).err().unwrap();
+        assert!(error.contains("command demo/build"), "{error}");
+        assert!(error.contains("command add demo build"), "{error}");
+    }
+
+    #[test]
     fn legacy_environment_bindings_are_ignored_and_removed_on_save() {
         let old = r#"{"version":1,"clients":{},"projects":{"demo":{"cwd":"/tmp","commands":{},"secrets":{"token":"op://Vault/Item/Field"},"env":{"TOKEN":{"secret":"token","optional":false}}}}}"#;
         let registry: Registry = serde_json::from_str(old).unwrap();
@@ -425,7 +451,7 @@ mod tests {
                             ("TOKEN".into(), "token".into()),
                             ("KEEP".into(), "keep".into()),
                         ]),
-                        executable: None,
+                        executable: "/bin/true".into(),
                     },
                 );
             }
@@ -496,7 +522,7 @@ mod tests {
                 argv: vec!["/bin/echo".into(), "ok".into()],
                 cwd: "/tmp/example".into(),
                 env: Default::default(),
-                executable: None,
+                executable: "/bin/echo".into(),
             },
         );
         project

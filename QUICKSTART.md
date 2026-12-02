@@ -60,5 +60,3 @@ Install LARP root-owned at `/usr/local/bin/larp`: download the release archive f
 If LARP is stopped, the MCP connection stays open and tool calls return a retryable error. Start LARP and retry the call in the same chat. A bridge launched directly from a terminal has that terminal's caller identity; test client permissions through the registered MCP application.
 
 An `exec` grant is separate and allows arbitrary commands in the project. Add it only if that client needs it: `permission add codex exec demo`.
-
-Commands saved by older versions show `UNPINNED` in `command list`; run `command update` for each to pin its executable.

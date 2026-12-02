@@ -150,7 +150,7 @@ pub fn run(args: &[String], session: &AdminSession) -> Result<(), String> {
                     argv,
                     cwd,
                     env,
-                    executable: Some(executable),
+                    executable,
                 },
             );
             changed = true;
@@ -225,15 +225,7 @@ pub fn run(args: &[String], session: &AdminSession) -> Result<(), String> {
                     command.cwd,
                     shlex::try_join(command.argv.iter().map(String::as_str)).unwrap_or_default(),
                     command.env.keys().cloned().collect::<Vec<_>>().join(","),
-                    command.executable.as_deref().unwrap_or("UNPINNED")
-                );
-            }
-            if commands
-                .values()
-                .any(|command| command.executable.is_none())
-            {
-                println!(
-                    "UNPINNED commands resolve their executable at each run. Re-run 'command update' to pin them."
+                    command.executable
                 );
             }
         }
@@ -1094,7 +1086,7 @@ mod tests {
                     argv: vec!["/usr/bin/true".into()],
                     cwd: "/tmp".into(),
                     env: BTreeMap::from([("REMOVED".into(), "REMOVED".into())]),
-                    executable: None,
+                    executable: "/usr/bin/true".into(),
                 },
             );
         }
@@ -1191,7 +1183,7 @@ mod tests {
                 argv: vec!["/usr/bin/true".into()],
                 cwd: "/tmp".into(),
                 env: BTreeMap::from([("DEPLOY_TOKEN".into(), "DEPLOY_TOKEN".into())]),
-                executable: None,
+                executable: "/usr/bin/true".into(),
             },
         );
         project

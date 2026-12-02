@@ -175,17 +175,14 @@ impl Runner {
         {
             return Err("client is not permitted to run this command".into());
         }
-        let pinned = match &command.executable {
-            Some(path) => Some(pinned_executable(path).map_err(|_| {
-                format!("pinned executable for {project}/{name} is missing or not executable; ask the administrator to run 'command update {project} {name} ...' to re-pin it")
-            })?),
-            None => None,
-        };
+        let pinned = pinned_executable(&command.executable).map_err(|_| {
+            format!("pinned executable for {project}/{name} is missing or not executable; ask the administrator to run 'command update {project} {name} ...' to re-pin it")
+        })?;
         self.run_argv(
             client,
             project,
             &command.argv,
-            pinned,
+            Some(pinned),
             &command.cwd,
             &command.env,
             env,
@@ -295,8 +292,8 @@ impl Runner {
                 injected.push((variable.as_str(), value.as_str()));
             }
         }
-        // A pinned command runs its saved path with no search; older commands
-        // and exec resolve with system PATH ahead of node_modules/.bin.
+        // A registered command runs its pinned path with no search; exec
+        // resolves with system PATH ahead of node_modules/.bin.
         let executable = match pinned {
             Some(path) => path,
             None => resolve_with_path(&argv[0], cwd, &self.path)?,
@@ -847,7 +844,7 @@ pub(crate) mod tests {
                 argv: vec!["tool".into()],
                 cwd: directory.to_string_lossy().into_owned(),
                 env: BTreeMap::new(),
-                executable: None,
+                executable: bin.join("tool").to_string_lossy().into_owned(),
             },
         );
         let client = &runner.registry.clients["test"];
@@ -887,7 +884,7 @@ pub(crate) mod tests {
                     argv: vec!["/bin/sh".into(), "-c".into(), "cargo".into()],
                     cwd: "/private/tmp".into(),
                     env: BTreeMap::new(),
-                    executable: None,
+                    executable: "/bin/sh".into(),
                 },
             );
         let result = runner
@@ -922,11 +919,16 @@ pub(crate) mod tests {
         let cwd = root.join("project").to_string_lossy().into_owned();
         let project = runner.registry.projects.get_mut("demo").unwrap();
         project.cwd = cwd.clone();
-        for (name, argv) in [
-            ("build", vec!["cargo".to_owned()]),
+        for (name, argv, executable) in [
+            (
+                "build",
+                vec!["cargo".to_owned()],
+                root.join("tools/cargo").to_string_lossy().into_owned(),
+            ),
             (
                 "nested",
                 vec!["/bin/sh".into(), "-c".into(), "cargo".into()],
+                "/bin/sh".into(),
             ),
         ] {
             project.commands.insert(
@@ -935,7 +937,7 @@ pub(crate) mod tests {
                     argv,
                     cwd: cwd.clone(),
                     env: BTreeMap::new(),
-                    executable: None,
+                    executable,
                 },
             );
         }
@@ -955,9 +957,8 @@ pub(crate) mod tests {
             root.join("tools/cargo").to_str().unwrap()
         );
         let client = &runner.registry.clients["test"];
-        // Legacy unpinned command, nested child lookup, and exec all prefer PATH.
+        // Nested child lookup and exec both prefer PATH.
         for result in [
-            runner.run(client, "demo", "build", None).unwrap(),
             runner.run(client, "demo", "nested", None).unwrap(),
             runner
                 .exec(client, "demo", &["cargo".into()], None)
@@ -992,7 +993,7 @@ pub(crate) mod tests {
             .commands
             .get_mut("build")
             .unwrap()
-            .executable = Some(pinned);
+            .executable = pinned;
         let client = &runner.registry.clients["test"];
         let result = runner.run(client, "demo", "build", None).unwrap();
         assert_eq!(result.stdout.trim(), "pinned-tool");
@@ -1002,36 +1003,6 @@ pub(crate) mod tests {
         let error = runner.run(client, "demo", "build", None).err().unwrap();
         assert!(error.contains("command update demo build"), "{error}");
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn legacy_registry_without_pinned_path_still_loads_and_runs() {
-        let legacy: RegisteredCommand =
-            serde_json::from_str(r#"{"argv":["/usr/bin/true"],"cwd":"/private/tmp"}"#).unwrap();
-        assert!(legacy.executable.is_none());
-        assert!(!serde_json::to_string(&legacy)
-            .unwrap()
-            .contains("executable"));
-        let mut runner = dummy();
-        runner
-            .registry
-            .projects
-            .get_mut("demo")
-            .unwrap()
-            .commands
-            .insert("legacy".into(), legacy);
-        runner
-            .registry
-            .clients
-            .get_mut("test")
-            .unwrap()
-            .commands
-            .insert(("demo".into(), "legacy".into()));
-        let client = &runner.registry.clients["test"];
-        assert_eq!(
-            runner.run(client, "demo", "legacy", None).unwrap().status,
-            Some(0)
-        );
     }
 
     pub(crate) fn dummy() -> Runner {
@@ -1046,7 +1017,7 @@ pub(crate) mod tests {
                 argv: vec!["/usr/bin/env".into()],
                 cwd: "/private/tmp".into(),
                 env: BTreeMap::new(),
-                executable: None,
+                executable: "/usr/bin/env".into(),
             },
         );
         project
