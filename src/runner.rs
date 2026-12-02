@@ -81,8 +81,9 @@ impl Runner {
         let references = references(&registry);
         let mut values = SecretValues::new();
         for ((project, name), reference) in &references {
-            let value = secrets::read(reference)
-                .map_err(|_| format!("Could not load secret {project}/{name} from 1Password"))?;
+            let value = secrets::read(reference).map_err(|error| {
+                format!("Could not load secret {project}/{name} from 1Password: {error}")
+            })?;
             values.insert((project.clone(), name.clone()), Arc::new(value));
         }
         let values = Arc::new(values);

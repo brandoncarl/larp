@@ -179,6 +179,16 @@ The `larp start` terminal shows short, readable client and command activity. It 
 
 Audit records go to private `~/.madscience/larp/audit.jsonl`, rotate at 10 MiB, and retain five files. They include a LARP-generated `requestId`, client, project, tool, permission decision, registered command name, rejection error code and reason, duration, exit status, timeout, and resolved executable. Rejected commands also print their reason and request ID in the server terminal. Missing command secrets identify the environment variable and registered secret name, never a value or reference. Restore the missing secret with `secret add <project> <name> <op://reference>` to repair existing bindings without recreating commands or grants. The same `requestId` appears in tool results and malformed or oversized request errors, so those calls can be matched to their audit records. LARP does not log the client-supplied JSON-RPC ID, arguments, file contents, references, environment values, or command output. Defaults are 32 concurrent commands and 128 MCP connections; `LARP_MAX_COMMANDS` and `LARP_MAX_CONNECTIONS` configure them on the server process.
 
+### The 1Password CLI must be genuine
+
+LARP reads secrets with the 1Password CLI, `op`. Because a program earlier on `PATH` (for example in the user-writable `/opt/homebrew/bin`) would otherwise see every secret, LARP runs only the genuine CLI:
+
+- It finds `op` once, on the `PATH` of the LARP process, takes the first match, and follows symlinks to the real file.
+- Before every use it checks that file's code signature against the requirement `identifier "com.1password.op"` signed with a Developer ID Application certificate for AgileBits Inc. (team `2BUA8C4S2C`).
+- It starts that exact path suspended, checks the signature of the code macOS actually loaded, and only then lets it run. A file swapped after the first check is stopped before it executes.
+
+If `op` is missing, unsigned, altered, or signed by anyone else, LARP refuses and names the path it found. It does not search further along `PATH`, and no setting or environment variable turns the check off. Remove or fix the reported file, or put the 1Password CLI earlier on `PATH`, then restart. LARP keeps your environment for `op` (so `OP_*` settings still apply) but gives it only `/dev/null` for input and errors.
+
 `larp auth` checks 1Password approval without printing secret values.
 
 `secret remove <project> <name>` also removes every command environment binding to that secret in the same project and its client secret grants. It reports affected commands and preserves their other bindings, arguments, working directories, and command grants.

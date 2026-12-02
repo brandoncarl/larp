@@ -35,6 +35,8 @@ mod mac {
     unsafe extern "C" {
         static kSecGuestAttributePid: Cf;
         static kSecCodeInfoCertificates: Cf;
+        static kSecCodeInfoIdentifier: Cf;
+        static kSecCodeInfoTeamIdentifier: Cf;
         fn SecStaticCodeCreateWithPath(path: Cf, flags: u32, code: *mut Cf) -> c_int;
         fn SecStaticCodeCheckValidity(code: Cf, flags: u32, requirement: Cf) -> c_int;
         fn SecCodeCopySigningInformation(code: Cf, flags: u32, information: *mut Cf) -> c_int;
@@ -105,8 +107,8 @@ mod mac {
             .map_err(|_| "invalid code requirement UTF-8".into())
     }
 
-    pub fn capture(path: &str) -> Result<ClientIdentity, String> {
-        let bytes = std::path::Path::new(path).as_os_str().as_bytes();
+    fn static_code(path: &std::path::Path) -> Result<Owned, String> {
+        let bytes = path.as_os_str().as_bytes();
         let url = Owned::new(unsafe {
             CFURLCreateFromFileSystemRepresentation(
                 std::ptr::null(),
@@ -118,9 +120,66 @@ mod mac {
         let mut code = std::ptr::null();
         let status = unsafe { SecStaticCodeCreateWithPath(url.0, 0, &mut code) };
         if status != 0 {
-            return Err("could not inspect client code signature".into());
+            return Err("could not inspect code signature".into());
         }
-        let code = Owned::new(code)?;
+        Owned::new(code)
+    }
+
+    fn requirement(text: &str) -> Result<Owned, String> {
+        let text = cf_string(text)?;
+        let mut requirement = std::ptr::null();
+        if unsafe { SecRequirementCreateWithString(text.0, 0, &mut requirement) } != 0 {
+            return Err("signing requirement is invalid".into());
+        }
+        Owned::new(requirement)
+    }
+
+    /// kSecCSCheckAllArchitectures | kSecCSStrictValidate
+    const STRICT: u32 = 1 | 1 << 4;
+    const REQUIREMENT_FAILED: c_int = -67050;
+
+    /// Check a file on disk against a code requirement, describing what was
+    /// found when it does not satisfy it.
+    pub fn check_static(
+        path: &std::path::Path,
+        requirement_text: &str,
+    ) -> Result<super::StaticSignature, String> {
+        use super::StaticSignature;
+        let code = static_code(path)?;
+        match unsafe { SecStaticCodeCheckValidity(code.0, STRICT, std::ptr::null()) } {
+            0 => {}
+            UNSIGNED => return Ok(StaticSignature::Unsigned),
+            _ => return Ok(StaticSignature::Invalid),
+        }
+        let expected = requirement(requirement_text)?;
+        match unsafe { SecStaticCodeCheckValidity(code.0, STRICT, expected.0) } {
+            0 => return Ok(StaticSignature::Satisfied),
+            REQUIREMENT_FAILED => {}
+            _ => return Ok(StaticSignature::Invalid),
+        }
+        let mut info = std::ptr::null();
+        if unsafe { SecCodeCopySigningInformation(code.0, 1 << 1, &mut info) } != 0 {
+            return Ok(StaticSignature::Other {
+                team: None,
+                identifier: None,
+            });
+        }
+        let info = Owned::new(info)?;
+        let text = |key: Cf| {
+            let value = unsafe { CFDictionaryGetValue(info.0, key) };
+            (!value.is_null())
+                .then(|| string_from_cf(value).ok())
+                .flatten()
+        };
+        Ok(StaticSignature::Other {
+            team: text(unsafe { kSecCodeInfoTeamIdentifier }),
+            identifier: text(unsafe { kSecCodeInfoIdentifier }),
+        })
+    }
+
+    pub fn capture(path: &str) -> Result<ClientIdentity, String> {
+        let code = static_code(std::path::Path::new(path))
+            .map_err(|_| "could not inspect client code signature")?;
         match unsafe { SecStaticCodeCheckValidity(code.0, 0, std::ptr::null()) } {
             0 => {}
             UNSIGNED => return Ok(ClientIdentity::PathOnly),
@@ -147,6 +206,13 @@ mod mac {
         Ok(ClientIdentity::Signed {
             requirement: string_from_cf(text.0)?,
         })
+    }
+
+    /// Check a running (possibly suspended) process against a requirement.
+    /// The kernel reports the code it actually mapped, so this is not subject
+    /// to a file being swapped on disk after a static check.
+    pub fn check_running(pid: i32, requirement: &str) -> Result<(), String> {
+        validate_running(pid, requirement)
     }
 
     fn validate_running(pid: i32, requirement: &str) -> Result<(), String> {
@@ -377,8 +443,30 @@ mod mac {
     }
 }
 
+/// The outcome of checking a file's code signature against a requirement.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StaticSignature {
+    Satisfied,
+    Unsigned,
+    Invalid,
+    Other {
+        team: Option<String>,
+        identifier: Option<String>,
+    },
+}
+
 #[cfg(target_os = "macos")]
-pub use mac::{capture, identify, unregistered_process};
+pub use mac::{capture, check_running, check_static, identify, unregistered_process};
+
+#[cfg(not(target_os = "macos"))]
+pub fn check_static(_: &std::path::Path, _: &str) -> Result<StaticSignature, String> {
+    Err("code signature verification currently requires macOS".into())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn check_running(_: i32, _: &str) -> Result<(), String> {
+    Err("code signature verification currently requires macOS".into())
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn capture(_: &str) -> Result<ClientIdentity, String> {
