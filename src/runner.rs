@@ -75,6 +75,12 @@ impl Runner {
         }
     }
 
+    /// Redacts every loaded secret value and its encodings, as command output is.
+    pub fn redactor(&self) -> Result<Redactor, String> {
+        let values = self.values()?;
+        Ok(Redactor::new(values.values().map(|value| value.as_str())))
+    }
+
     pub fn load(registry: Registry, timeout: Duration) -> Result<Self, String> {
         let max_commands = limits::configured("LARP_MAX_COMMANDS", 32, 1024)?;
         let path = runtime_path()?;

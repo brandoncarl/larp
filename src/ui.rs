@@ -22,12 +22,41 @@ pub fn heading(text: &str) -> String {
     paint(text, "1;36")
 }
 
+/// The leading glyph of a status line, colored when the terminal allows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    Note,
+    Success,
+    Failure,
+    Warning,
+}
+
+impl Mark {
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Self::Note => "→",
+            Self::Success => "✓",
+            Self::Failure => "✗",
+            Self::Warning => "!",
+        }
+    }
+
+    pub fn painted(self) -> String {
+        let color = match self {
+            Self::Note => "1;36",
+            Self::Success => "1;32",
+            Self::Failure | Self::Warning => "1;31",
+        };
+        paint(self.glyph(), color)
+    }
+}
+
 pub fn success(message: &str) {
-    println!("{} {message}", paint("✓", "1;32"));
+    println!("{} {message}", Mark::Success.painted());
 }
 
 pub fn error(message: &str) {
-    eprintln!("{} {}", paint("✗", "1;31"), error_text(message));
+    eprintln!("{} {}", Mark::Failure.painted(), error_text(message));
 }
 
 pub fn error_text(message: &str) -> String {
@@ -43,13 +72,13 @@ pub fn warning(lines: &[String]) {
     let rule = paint(&"!".repeat(72), "1;31");
     println!("{rule}");
     for line in lines {
-        println!("{} {line}", paint("!", "1;31"));
+        println!("{} {line}", Mark::Warning.painted());
     }
     println!("{rule}");
 }
 
 pub fn note(message: &str) {
-    println!("{} {message}", paint("→", "1;36"));
+    println!("{} {message}", Mark::Note.painted());
 }
 
 pub fn start_banner() {

@@ -1,9 +1,11 @@
 use crate::{
     audit::{Audit, Event},
     limits,
+    redaction::Redactor,
     registry::Registry,
     runner::Runner,
     signing,
+    ui::Mark,
 };
 use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
@@ -404,13 +406,23 @@ fn serve_inner<R: BufRead, W: Write>(
                             continue;
                         }
                     }
-                    let action = if tool == Some("command") {
-                        name.unwrap_or("command")
+                    let action = if tool == Some("exec") {
+                        let argv = argv.as_deref().unwrap_or_default();
+                        match runner.redactor() {
+                            Ok(redactor) => Action::Exec(argv, &redactor).to_string(),
+                            Err(_) => "exec (arguments hidden)".to_owned(),
+                        }
                     } else {
-                        "exec"
+                        Action::Command(name.unwrap_or_default()).to_string()
+                    };
+                    let shown_project = terminal_text(project);
+                    let show = |activity| {
+                        let (mark, line) =
+                            activity_line(client_name, &shown_project, &action, activity);
+                        eprintln!("{} {line}", mark.painted());
                     };
                     if audit.is_some() {
-                        eprintln!("→ {client_name} · {project} / {action}");
+                        show(Activity::Started);
                     }
                     let started = Instant::now();
                     let result = if tool == Some("exec") {
@@ -458,27 +470,19 @@ fn serve_inner<R: BufRead, W: Write>(
                             )?;
                             continue;
                         }
-                        let duration = started.elapsed().as_secs_f64();
-                        match &result {
-                            Ok(outcome) if outcome.timed_out => {
-                                eprintln!("✗ {client_name} · {project} / {action} · timed out ({duration:.1}s)")
-                            }
-                            Ok(outcome) if outcome.status == Some(0) => {
-                                eprintln!("✓ {client_name} · {project} / {action} · done ({duration:.1}s)")
-                            }
-                            Ok(outcome) => eprintln!(
-                                "✗ {client_name} · {project} / {action} · exit {} ({duration:.1}s)",
-                                outcome
-                                    .status
-                                    .map_or_else(|| "unknown".to_owned(), |code| code.to_string())
-                            ),
-                            Err(message) if message == limits::BUSY => {
-                                eprintln!("! {client_name} · {project} / {action} · busy")
-                            }
-                            Err(message) => {
-                                eprintln!("✗ {client_name} · {project} / {action} · rejected · {} · {message} · request {request_id}", run_error_code(message))
-                            }
-                        }
+                        let seconds = started.elapsed().as_secs_f64();
+                        let activity = match &result {
+                            Ok(outcome) if outcome.timed_out => Activity::TimedOut(seconds),
+                            Ok(outcome) if outcome.status == Some(0) => Activity::Done(seconds),
+                            Ok(outcome) => Activity::Exit(outcome.status, seconds),
+                            Err(message) if message == limits::BUSY => Activity::Busy,
+                            Err(message) => Activity::Rejected {
+                                code: run_error_code(message),
+                                message,
+                                request_id: &request_id,
+                            },
+                        };
+                        show(activity);
                     }
                     let response = match result {
                         Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":{
@@ -499,6 +503,130 @@ fn serve_inner<R: BufRead, W: Write>(
             }
             _ => error(&mut output, id, -32601, "Method not found")?,
         }
+    }
+}
+
+/// Widest command, project, or name shown on an activity line, in chars.
+const ACTIVITY_WIDTH: usize = 120;
+
+/// What an MCP call runs, as shown on the `larp start` activity lines.
+enum Action<'a> {
+    /// A registered command, shown by name only, never its saved argv.
+    Command(&'a str),
+    /// Caller-supplied argv, redacted like command output.
+    Exec(&'a [String], &'a Redactor),
+}
+
+impl std::fmt::Display for Action<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Command(name) => write!(f, "command {}", terminal_text(name)),
+            Self::Exec(argv, redactor) => {
+                let mut shown = argv
+                    .iter()
+                    .map(|arg| {
+                        let mut arg = arg.clone();
+                        redactor.redact(&mut arg);
+                        shell_quote(&arg)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                // A secret split across arguments is caught once joined.
+                redactor.redact(&mut shown);
+                write!(f, "exec {}", terminal_text(&shown))
+            }
+        }
+    }
+}
+
+fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| c.is_whitespace() || c == '\'' || c == '"')
+    {
+        return arg.to_owned();
+    }
+    format!("'{}'", arg.replace('\'', r"'\''"))
+}
+
+/// Caller text made safe for the admin's terminal: control and invisible
+/// formatting characters become `�`, and long text is cut to
+/// `ACTIVITY_WIDTH` chars ending in `…`.
+fn terminal_text(text: &str) -> String {
+    let mut shown: String = text
+        .chars()
+        .map(|c| if is_hidden(c) { '\u{FFFD}' } else { c })
+        .collect();
+    if let Some((cut, _)) = shown.char_indices().nth(ACTIVITY_WIDTH - 1) {
+        if shown[cut..].chars().nth(1).is_some() {
+            shown.truncate(cut);
+            shown.push('…');
+        }
+    }
+    shown
+}
+
+/// C0/C1 controls, line and paragraph separators, bidi controls, and
+/// zero-width or other invisible formatting characters.
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+/// One stage of an MCP call, as printed in the `larp start` terminal.
+enum Activity<'a> {
+    Started,
+    Done(f64),
+    TimedOut(f64),
+    Exit(Option<i32>, f64),
+    Busy,
+    Rejected {
+        code: &'a str,
+        message: &'a str,
+        request_id: &'a str,
+    },
+}
+
+/// The mark and the rest of the line. `client` must already be a validated
+/// registered name; `project` and `action` must already have passed through
+/// `terminal_text`.
+fn activity_line(client: &str, project: &str, action: &str, activity: Activity) -> (Mark, String) {
+    let call = format!("{client} · {project} · {action}");
+    match activity {
+        Activity::Started => (Mark::Note, call),
+        Activity::Done(seconds) => (Mark::Success, format!("{call} ({seconds:.1}s)")),
+        Activity::TimedOut(seconds) => {
+            (Mark::Failure, format!("{call} (timed out, {seconds:.1}s)"))
+        }
+        Activity::Exit(Some(code), seconds) => (
+            Mark::Failure,
+            format!("{call} (exit {code}, {seconds:.1}s)"),
+        ),
+        Activity::Exit(None, seconds) => (
+            Mark::Failure,
+            format!("{call} (killed by signal, {seconds:.1}s)"),
+        ),
+        Activity::Busy => (Mark::Warning, format!("{call} (busy)")),
+        Activity::Rejected {
+            code,
+            message,
+            request_id,
+        } => (
+            Mark::Failure,
+            format!("{call} (rejected: {code} · {message} · request {request_id})"),
+        ),
     }
 }
 
@@ -527,6 +655,147 @@ fn error(output: &mut impl Write, id: &Value, code: i32, message: &str) -> Resul
         output,
         &json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":crate::ui::error_text(message)}}),
     )
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::{activity_line, terminal_text, Action, Activity};
+    use crate::redaction::Redactor;
+
+    fn exec(argv: &[&str], secrets: &[&str]) -> String {
+        let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+        Action::Exec(&argv, &Redactor::new(secrets.iter().copied())).to_string()
+    }
+
+    fn line(action: &str, activity: Activity) -> String {
+        let (mark, rest) = activity_line("claude", "soundcast", action, activity);
+        format!("{} {rest}", mark.glyph())
+    }
+
+    #[test]
+    fn exec_shows_plain_argv() {
+        assert_eq!(exec(&["bun", "run", "test"], &[]), "exec bun run test");
+    }
+
+    #[test]
+    fn exec_quotes_spaces_empty_and_quote_arguments() {
+        assert_eq!(
+            exec(&["git", "commit", "-m", "fix it", ""], &[]),
+            "exec git commit -m 'fix it' ''"
+        );
+        assert_eq!(exec(&["echo", "it's"], &[]), r"exec echo 'it'\''s'");
+    }
+
+    #[test]
+    fn exec_redacts_secret_values_and_encodings() {
+        let secret = "hunter2-very-secret";
+        let shown = exec(
+            &["curl", "-H", &format!("Authorization: Bearer {secret}")],
+            &[secret],
+        );
+        assert_eq!(shown, "exec curl -H 'Authorization: Bearer REDACTED'");
+        let hex: String = secret.bytes().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(exec(&["echo", &hex], &[secret]), "exec echo REDACTED");
+        // A secret split across two arguments is still hidden once joined.
+        assert_eq!(
+            exec(&["echo", "open", "sesame"], &["open sesame"]),
+            "exec echo REDACTED"
+        );
+    }
+
+    #[test]
+    fn exec_neutralizes_terminal_control() {
+        let shown = exec(
+            &[
+                "echo",
+                "\x1b[2J\x1b[31mred",
+                "a\nb\rc\td",
+                "\u{202E}evil\u{2066}",
+                "\u{9b}x\u{2028}y",
+            ],
+            &[],
+        );
+        assert_eq!(
+            shown,
+            "exec echo \u{FFFD}[2J\u{FFFD}[31mred 'a\u{FFFD}b\u{FFFD}c\u{FFFD}d' \u{FFFD}evil\u{FFFD} '\u{FFFD}x\u{FFFD}y'"
+        );
+        assert!(!shown.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn exec_truncates_long_argv_on_a_char_boundary() {
+        let long = "é".repeat(200);
+        let shown = exec(&["echo", &long], &[]);
+        let argv = shown.strip_prefix("exec ").unwrap();
+        assert_eq!(argv.chars().count(), 120);
+        assert!(argv.ends_with('…'));
+        assert_eq!(argv, format!("echo {}…", "é".repeat(114)));
+        let exact = "x".repeat(120);
+        assert_eq!(terminal_text(&exact), exact);
+        assert_eq!(
+            terminal_text(&"x".repeat(121)),
+            format!("{}…", "x".repeat(119))
+        );
+    }
+
+    #[test]
+    fn command_shows_only_the_name() {
+        assert_eq!(Action::Command("deploy").to_string(), "command deploy");
+        assert_eq!(
+            Action::Command("de\x1bploy").to_string(),
+            "command de\u{FFFD}ploy"
+        );
+        assert_eq!(terminal_text("sound\ncast"), "sound\u{FFFD}cast");
+    }
+
+    #[test]
+    fn each_line_shape() {
+        let exec = "exec bun run test";
+        let command = "command deploy";
+        assert_eq!(
+            line(exec, Activity::Started),
+            "→ claude · soundcast · exec bun run test"
+        );
+        assert_eq!(
+            line(command, Activity::Started),
+            "→ claude · soundcast · command deploy"
+        );
+        assert_eq!(
+            line(exec, Activity::Done(1.2)),
+            "✓ claude · soundcast · exec bun run test (1.2s)"
+        );
+        assert_eq!(
+            line(command, Activity::Done(48.3)),
+            "✓ claude · soundcast · command deploy (48.3s)"
+        );
+        assert_eq!(
+            line(exec, Activity::Exit(Some(2), 1.2)),
+            "✗ claude · soundcast · exec bun run test (exit 2, 1.2s)"
+        );
+        assert_eq!(
+            line(exec, Activity::Exit(None, 0.4)),
+            "✗ claude · soundcast · exec bun run test (killed by signal, 0.4s)"
+        );
+        assert_eq!(
+            line(command, Activity::TimedOut(180.0)),
+            "✗ claude · soundcast · command deploy (timed out, 180.0s)"
+        );
+        assert_eq!(
+            line(exec, Activity::Busy),
+            "! claude · soundcast · exec bun run test (busy)"
+        );
+        assert_eq!(
+            line(
+                exec,
+                Activity::Rejected {
+                    code: "COMMAND_REJECTED",
+                    message: "client is not permitted to exec in this project",
+                    request_id: "0123456789abcdef",
+                }
+            ),
+            "✗ claude · soundcast · exec bun run test (rejected: COMMAND_REJECTED · client is not permitted to exec in this project · request 0123456789abcdef)"
+        );
+    }
 }
 
 #[cfg(test)]

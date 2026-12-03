@@ -207,7 +207,16 @@ Release builds of `larp start`, `larp admin`, `larp dash`, and standalone manage
 
 The private socket is `/private/tmp/larp-<user ID>/mcp.sock`. LARP checks its peer user and PID and resolves the bridge's parent from macOS. Signed client registrations use a captured code-signing requirement; unsigned and older registrations are explicitly **path-only**. Use `client update` on an older signed client to capture its signature. MCP `clientInfo` is not used as identity.
 
-The `larp start` terminal shows short, readable client and command activity. It does not print process paths, PIDs, command arguments, environment values, or secret references. The private rotating audit file remains JSON Lines for structured review and records decisions without command output or secret values.
+The `larp start` terminal shows one short line per call: the client, the project, and either `command <name>` (never its saved arguments) or `exec` with the caller's arguments. Those `exec` arguments are redacted like command output (every loaded secret value and its common encodings become `REDACTED`), control and invisible characters are replaced with `�`, and the command is cut to 120 characters. The terminal does not print process paths, PIDs, environment values, or secret references, and the audit file records no arguments at all. The private rotating audit file remains JSON Lines for structured review and records decisions without command output or secret values.
+
+```text
+→ claude · soundcast · exec bun run test
+✓ claude · soundcast · exec bun run test (1.2s)
+✗ claude · soundcast · exec bun run test (exit 2, 1.2s)
+✗ claude · soundcast · command deploy (timed out, 180.0s)
+! claude · soundcast · exec bun run test (busy)
+✗ claude · soundcast · exec bun run test (rejected: COMMAND_REJECTED · client is not permitted to exec in this project · request 0123456789abcdef)
+```
 
 Audit records go to private `~/.madscience/larp/audit.jsonl`, rotate at 10 MiB, and retain five files. They include a LARP-generated `requestId`, client, project, tool, permission decision, registered command name, rejection error code and reason, duration, exit status, timeout, and resolved executable. Rejected commands also print their reason and request ID in the server terminal. Missing command secrets identify the environment variable and registered secret name, never a value or reference. Restore the missing secret with `secret add <project> <name> <op://reference>` to repair existing bindings without recreating commands or grants. The same `requestId` appears in tool results and malformed or oversized request errors, so those calls can be matched to their audit records. LARP does not log the client-supplied JSON-RPC ID, arguments, file contents, references, environment values, or command output. Defaults are 32 concurrent commands and 128 MCP connections; `LARP_MAX_COMMANDS` and `LARP_MAX_CONNECTIONS` configure them on the server process.
 
