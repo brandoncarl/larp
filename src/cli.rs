@@ -256,14 +256,16 @@ pub fn run(args: &[String], session: &AdminSession) -> Result<(), String> {
             }
             let source = resolved.to_str().ok_or("reference path must be UTF-8")?;
             let incoming = crate::env_file::read(source)?;
-            let plan = plan_secret_import(&item.secrets, &incoming, confirm_secret_overwrite)?;
-            for (name, reference) in &plan.changes {
-                if !item.secrets.contains_key(name) {
-                    item.imported_secrets.insert(name.clone());
-                }
-                item.secrets.insert(name.clone(), reference.clone());
-            }
-            changed = item.secret_sources.insert(source.to_owned()) || !plan.changes.is_empty();
+            let plan = plan_secret_import(
+                &item.secrets,
+                &item.imported_secrets,
+                &incoming,
+                confirm_secret_overwrite,
+            )?;
+            apply_secret_import(item, &plan);
+            changed = item.secret_sources.insert(source.to_owned())
+                || !plan.changes.is_empty()
+                || !plan.adopted.is_empty();
             import_report = Some(plan);
         }
         ["secret", "remove", project, name] => {
@@ -395,11 +397,18 @@ pub fn run(args: &[String], session: &AdminSession) -> Result<(), String> {
         for (name, reference) in &report.changes {
             println!("  {name} = {reference}");
         }
+        for name in &report.adopted {
+            println!("  {name} adopted; project refresh now manages it");
+        }
         println!(
-            "Secrets: {} added, {} overwritten, {} identical skipped, {} conflicts kept.",
-            report.added, report.overwritten, report.identical, report.kept
+            "Secrets: {} added, {} overwritten, {} adopted, {} identical skipped, {} conflicts kept.",
+            report.added,
+            report.overwritten,
+            report.adopted.len(),
+            report.identical,
+            report.kept
         );
-        if changed {
+        if !report.changes.is_empty() {
             println!("Updated references load on the next MCP call.");
         }
     }
@@ -505,9 +514,17 @@ fn refresh_project(
     secrets.retain(|name, _| !project.imported_secrets.contains(name));
     let mut imported = BTreeSet::new();
     for (name, reference) in incoming {
-        if let Entry::Vacant(entry) = secrets.entry(name.clone()) {
-            entry.insert(reference);
-            imported.insert(name);
+        match secrets.entry(name.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(reference);
+                imported.insert(name);
+            }
+            // A manual secret the file names identically is adopted; one
+            // that differs stays manual and is never overwritten.
+            Entry::Occupied(entry) if *entry.get() == reference => {
+                imported.insert(name);
+            }
+            Entry::Occupied(_) => {}
         }
     }
     let removed: Vec<_> = project
@@ -571,6 +588,11 @@ fn project_changes(before: &Registry, after: &Registry, project: &str) -> Vec<St
     for (name, reference) in &old.secrets {
         if !new.secrets.contains_key(name) {
             lines.push(format!("  - secret {name} (was {reference})"));
+        }
+    }
+    for name in new.imported_secrets.difference(&old.imported_secrets) {
+        if old.secrets.get(name) == new.secrets.get(name) {
+            lines.push(format!("  * adopt secret {name} from its reference file"));
         }
     }
     let commands: BTreeSet<&String> = old.commands.keys().chain(new.commands.keys()).collect();
@@ -759,12 +781,15 @@ struct ImportPlan {
     changes: Vec<(String, String)>,
     added: usize,
     overwritten: usize,
+    /// Manual secrets the file names with the identical reference.
+    adopted: Vec<String>,
     identical: usize,
     kept: usize,
 }
 
 fn plan_secret_import(
     existing: &BTreeMap<String, String>,
+    imported: &BTreeSet<String>,
     incoming: &BTreeMap<String, String>,
     mut decide: impl FnMut(&str, &str, &str) -> Result<ImportDecision, String>,
 ) -> Result<ImportPlan, String> {
@@ -775,7 +800,8 @@ fn plan_secret_import(
                 plan.changes.push((name.clone(), reference.clone()));
                 plan.added += 1;
             }
-            Some(current) if current == reference => plan.identical += 1,
+            Some(current) if current == reference && imported.contains(name) => plan.identical += 1,
+            Some(current) if current == reference => plan.adopted.push(name.clone()),
             Some(current) => match decide(name, current, reference)? {
                 ImportDecision::Yes => {
                     plan.changes.push((name.clone(), reference.clone()));
@@ -789,6 +815,20 @@ fn plan_secret_import(
         }
     }
     Ok(plan)
+}
+
+/// Names new to the project and adopted manual names become imported;
+/// confirmed overwrites keep their current manual or imported status.
+fn apply_secret_import(project: &mut Project, plan: &ImportPlan) {
+    for (name, reference) in &plan.changes {
+        if !project.secrets.contains_key(name) {
+            project.imported_secrets.insert(name.clone());
+        }
+        project.secrets.insert(name.clone(), reference.clone());
+    }
+    project
+        .imported_secrets
+        .extend(plan.adopted.iter().cloned());
 }
 
 fn confirm_secret_overwrite(
@@ -1017,8 +1057,8 @@ pub(crate) fn prompt(label: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        command_env_bindings, plan_secret_import, resolve_command_cwd, resolve_import_path,
-        ImportDecision,
+        apply_secret_import, command_env_bindings, plan_secret_import, resolve_command_cwd,
+        resolve_import_path, ImportDecision,
     };
     use crate::registry::{Client, Project, RegisteredCommand, Registry};
     use std::collections::{BTreeMap, BTreeSet};
@@ -1089,7 +1129,7 @@ mod tests {
             "client".into(),
             Client {
                 process: "/bin/client".into(),
-                identity: Default::default(),
+                identity: crate::registry::ClientIdentity::PathOnly,
                 commands: BTreeSet::from([("demo".into(), "deploy".into())]),
                 secrets: BTreeSet::from([("demo".into(), "REMOVED".into())]),
                 exec: BTreeSet::new(),
@@ -1354,7 +1394,8 @@ mod tests {
             ("CHANGE".to_owned(), "op://vault/item/new".to_owned()),
             ("NEW".to_owned(), "op://vault/item/added".to_owned()),
         ]);
-        let plan = plan_secret_import(&existing, &incoming, |name, _, _| {
+        let imported = BTreeSet::from(["SAME".to_owned(), "CHANGE".to_owned()]);
+        let plan = plan_secret_import(&existing, &imported, &incoming, |name, _, _| {
             assert_eq!(name, "CHANGE");
             Ok(ImportDecision::No)
         })
@@ -1368,8 +1409,10 @@ mod tests {
             [("NEW".into(), "op://vault/item/added".into())]
         );
 
-        let plan =
-            plan_secret_import(&existing, &incoming, |_, _, _| Ok(ImportDecision::Yes)).unwrap();
+        let plan = plan_secret_import(&existing, &imported, &incoming, |_, _, _| {
+            Ok(ImportDecision::Yes)
+        })
+        .unwrap();
         assert_eq!(
             (plan.added, plan.overwritten, plan.identical, plan.kept),
             (1, 1, 1, 0)
@@ -1389,9 +1432,158 @@ mod tests {
             ),
         ]);
         assert!(
-            plan_secret_import(&existing, &incoming, |_, _, _| Ok(ImportDecision::Abort)).is_err()
+            plan_secret_import(&existing, &BTreeSet::new(), &incoming, |_, _, _| Ok(
+                ImportDecision::Abort
+            ))
+            .is_err()
         );
         assert_eq!(existing.len(), 1);
         assert!(!existing.contains_key("A_NEW"));
+    }
+
+    #[test]
+    fn import_adopts_identical_manual_secrets_and_keeps_grants() {
+        let mut project = Project {
+            secrets: BTreeMap::from([
+                ("MANUAL".into(), "op://vault/item/manual".into()),
+                ("DIFFERS".into(), "op://vault/item/registered".into()),
+                ("IMPORTED".into(), "op://vault/item/imported".into()),
+            ]),
+            imported_secrets: BTreeSet::from(["IMPORTED".into()]),
+            ..Project::default()
+        };
+        project.commands.insert(
+            "deploy".into(),
+            RegisteredCommand {
+                argv: vec!["/usr/bin/true".into()],
+                cwd: "/tmp".into(),
+                env: BTreeMap::from([("MANUAL".into(), "MANUAL".into())]),
+                executable: "/usr/bin/true".into(),
+            },
+        );
+        let mut registry = Registry::default();
+        registry.projects.insert("demo".into(), project);
+        registry.clients.insert(
+            "client".into(),
+            Client {
+                process: "/bin/client".into(),
+                identity: crate::registry::ClientIdentity::PathOnly,
+                commands: BTreeSet::from([("demo".into(), "deploy".into())]),
+                secrets: BTreeSet::from([("demo".into(), "MANUAL".into())]),
+                exec: BTreeSet::new(),
+            },
+        );
+        let incoming = BTreeMap::from([
+            ("MANUAL".to_owned(), "op://vault/item/manual".to_owned()),
+            ("DIFFERS".to_owned(), "op://vault/item/file".to_owned()),
+            ("IMPORTED".to_owned(), "op://vault/item/imported".to_owned()),
+        ]);
+        let before = serde_json::to_value(&registry).unwrap();
+        let project = registry.projects.get_mut("demo").unwrap();
+        let mut asked = Vec::new();
+        let plan = plan_secret_import(
+            &project.secrets,
+            &project.imported_secrets,
+            &incoming,
+            |name, _, _| {
+                asked.push(name.to_owned());
+                Ok(ImportDecision::No)
+            },
+        )
+        .unwrap();
+        // A differing reference is still a conflict for the admin to decide.
+        assert_eq!(asked, ["DIFFERS"]);
+        assert_eq!(plan.adopted, ["MANUAL"]);
+        assert_eq!((plan.identical, plan.kept), (1, 1));
+        assert!(plan.changes.is_empty());
+        apply_secret_import(project, &plan);
+        assert_eq!(
+            project.imported_secrets,
+            BTreeSet::from(["IMPORTED".into(), "MANUAL".into()])
+        );
+        assert_eq!(project.secrets["DIFFERS"], "op://vault/item/registered");
+
+        // Only the imported set changed: references, bindings and grants did not.
+        let mut after = serde_json::to_value(&registry).unwrap();
+        after["projects"]["demo"]["imported_secrets"] =
+            before["projects"]["demo"]["imported_secrets"].clone();
+        assert_eq!(after, before);
+
+        // Importing again adopts nothing more.
+        let project = &registry.projects["demo"];
+        let plan = plan_secret_import(
+            &project.secrets,
+            &project.imported_secrets,
+            &incoming,
+            |_, _, _| Ok(ImportDecision::No),
+        )
+        .unwrap();
+        assert!(plan.adopted.is_empty() && plan.changes.is_empty());
+        assert_eq!(plan.identical, 2);
+    }
+
+    #[test]
+    fn refresh_adopts_identical_manual_secrets_and_keeps_differing_ones() {
+        let (root, file, mut registry) = refresh_fixture("adopt");
+        std::fs::write(
+            &file,
+            "DEPLOY_TOKEN=op://vault/deploy/token\nMANUAL=op://vault/item/manual\nDIFFERS=op://vault/item/file\n",
+        )
+        .unwrap();
+        let project = registry.projects.get_mut("demo").unwrap();
+        project
+            .secrets
+            .insert("MANUAL".into(), "op://vault/item/manual".into());
+        project
+            .secrets
+            .insert("DIFFERS".into(), "op://vault/item/registered".into());
+        registry.clients.insert(
+            "client".into(),
+            Client {
+                process: "/bin/client".into(),
+                identity: crate::registry::ClientIdentity::PathOnly,
+                commands: BTreeSet::from([("demo".into(), "deploy".into())]),
+                secrets: BTreeSet::from([
+                    ("demo".into(), "MANUAL".into()),
+                    ("demo".into(), "DIFFERS".into()),
+                ]),
+                exec: BTreeSet::new(),
+            },
+        );
+        // A manual secret the file names differently is a conflict, as before.
+        let before = serde_json::to_value(&registry).unwrap();
+        let error = super::refresh_project(&mut registry, "demo", |_| Ok(())).unwrap_err();
+        assert!(error.contains("DIFFERS"), "{error}");
+        assert_eq!(serde_json::to_value(&registry).unwrap(), before);
+
+        std::fs::write(
+            &file,
+            "DEPLOY_TOKEN=op://vault/deploy/token\nMANUAL=op://vault/item/manual\n",
+        )
+        .unwrap();
+        let mut shown = Vec::new();
+        assert!(super::refresh_project(&mut registry, "demo", |lines| {
+            shown = lines.to_vec();
+            Ok(())
+        })
+        .unwrap());
+        // The command's own source file binds MANUAL, as it would any secret.
+        assert_eq!(
+            shown,
+            [
+                "  * adopt secret MANUAL from its reference file",
+                "  + command deploy binds MANUAL to secret MANUAL"
+            ]
+        );
+        let project = &registry.projects["demo"];
+        assert_eq!(
+            project.imported_secrets,
+            BTreeSet::from(["DEPLOY_TOKEN".into(), "MANUAL".into()])
+        );
+        assert_eq!(project.secrets["MANUAL"], "op://vault/item/manual");
+        assert_eq!(project.secrets["DIFFERS"], "op://vault/item/registered");
+        assert_eq!(registry.clients["client"].secrets.len(), 2);
+        assert!(!super::refresh_project(&mut registry, "demo", |_| panic!("asked")).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

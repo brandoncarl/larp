@@ -36,7 +36,6 @@ impl Default for Registry {
 #[serde(deny_unknown_fields)]
 pub struct Client {
     pub process: String,
-    #[serde(default)]
     pub identity: ClientIdentity,
     pub commands: BTreeSet<(String, String)>,
     pub secrets: BTreeSet<(String, String)>,
@@ -44,13 +43,10 @@ pub struct Client {
     pub exec: BTreeSet<String>,
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClientIdentity {
-    Signed {
-        requirement: String,
-    },
-    #[default]
+    Signed { requirement: String },
     PathOnly,
 }
 
@@ -302,6 +298,14 @@ pub fn absolute_path(value: &str) -> Result<(), String> {
 /// so a registry this version cannot load says what to fix.
 fn older_shape(bytes: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let clients = value.get("clients").and_then(|clients| clients.as_object());
+    for (client_name, client) in clients.into_iter().flatten() {
+        if client.get("identity").is_none() {
+            return Some(format!(
+                "invalid LARP registry: client {client_name} was saved by an older LARP without an identity. Remove it from registry.json and register it again with 'client add {client_name} <path>' in larp admin, which will ask you to review and re-sign the registry"
+            ));
+        }
+    }
     for (project_name, project) in value.get("projects")?.as_object()? {
         if project.get("env").is_some() {
             return Some(format!(
@@ -428,6 +432,20 @@ mod tests {
                 .unwrap(),
             "invalid LARP registry"
         );
+    }
+
+    #[test]
+    fn client_without_identity_fails_to_load_by_name() {
+        let old = r#"{"version":1,"clients":{"tool":{"process":"/usr/local/bin/tool","commands":[],"secrets":[]}},"projects":{}}"#;
+        let error = Registry::from_bytes(old.as_bytes()).err().unwrap();
+        assert!(error.contains("client tool"), "{error}");
+        assert!(error.contains("without an identity"), "{error}");
+        let current = old.replace(
+            r#""commands""#,
+            r#""identity":{"kind":"path_only"},"commands""#,
+        );
+        let registry = Registry::from_bytes(current.as_bytes()).unwrap();
+        assert!(registry.clients["tool"].identity == ClientIdentity::PathOnly);
     }
 
     #[test]

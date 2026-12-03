@@ -5,7 +5,7 @@
 //! with the public key it read from 1Password and pinned at startup.
 use crate::registry::Registry;
 use crate::storage::{self, ANCHOR_FILE, HIGH_WATER_FILE, REGISTRY_FILE, SIGNATURE_FILE};
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand_core::{OsRng, RngCore};
@@ -92,16 +92,14 @@ pub fn op_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
 }
 
-fn hasher() -> Result<Argon2<'static>, String> {
+fn derive(password: &str, salt: &[u8]) -> Result<SigningKey, String> {
     let params = Params::new(19 * 1024, 2, 1, Some(32))
         .map_err(|_| "invalid signing key derivation parameters")?;
-    Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
-}
-
-fn derive(password: &str, salt: &[u8]) -> Result<SigningKey, String> {
+    // Caller-provided memory keeps argon2 free of its password-hash feature.
+    let mut memory = Zeroizing::new(vec![Block::default(); params.block_count()]);
     let mut seed = Zeroizing::new([0u8; 32]);
-    hasher()?
-        .hash_password_into(password.as_bytes(), salt, &mut *seed)
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into_with_memory(password.as_bytes(), salt, &mut *seed, &mut *memory)
         .map_err(|_| "could not derive registry signing key")?;
     Ok(SigningKey::from_bytes(&seed))
 }
