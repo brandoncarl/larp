@@ -408,8 +408,13 @@ fn serve_inner<R: BufRead, W: Write>(
                     }
                     let action = if tool == Some("exec") {
                         let argv = argv.as_deref().unwrap_or_default();
+                        let cwd = runner
+                            .registry
+                            .projects
+                            .get(project)
+                            .map(|item| item.cwd.as_str());
                         match runner.redactor() {
-                            Ok(redactor) => Action::Exec(argv, &redactor).to_string(),
+                            Ok(redactor) => Action::Exec(argv, &redactor, cwd).to_string(),
                             Err(_) => "exec (arguments hidden)".to_owned(),
                         }
                     } else {
@@ -513,30 +518,94 @@ const ACTIVITY_WIDTH: usize = 120;
 enum Action<'a> {
     /// A registered command, shown by name only, never its saved argv.
     Command(&'a str),
-    /// Caller-supplied argv, redacted like command output.
-    Exec(&'a [String], &'a Redactor),
+    /// Caller-supplied argv, redacted like command output, with paths inside
+    /// the project's cwd (when known) shown relative to it.
+    Exec(&'a [String], &'a Redactor, Option<&'a str>),
 }
 
 impl std::fmt::Display for Action<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Command(name) => write!(f, "command {}", terminal_text(name)),
-            Self::Exec(argv, redactor) => {
-                let mut shown = argv
+            Self::Exec(argv, redactor, cwd) => {
+                // Redact the original text first, so shortening cannot split
+                // or hide a secret match.
+                let redacted: Vec<String> = argv
                     .iter()
                     .map(|arg| {
                         let mut arg = arg.clone();
                         redactor.redact(&mut arg);
-                        shell_quote(&arg)
+                        arg
                     })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                // A secret split across arguments is caught once joined.
-                redactor.redact(&mut shown);
+                    .collect();
+                let join = |args: &[String]| {
+                    let joined = args
+                        .iter()
+                        .map(|arg| shell_quote(arg))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let mut shown = joined.clone();
+                    // A secret split across arguments is caught once joined.
+                    redactor.redact(&mut shown);
+                    (shown != joined, shown)
+                };
+                let (split_secret, mut shown) = join(&redacted);
+                if let (Some(cwd), false) = (cwd, split_secret) {
+                    let relative: Vec<String> = redacted
+                        .iter()
+                        .map(|arg| relative_paths(arg, cwd))
+                        .collect();
+                    shown = join(&relative).1;
+                }
                 write!(f, "exec {}", terminal_text(&shown))
             }
         }
     }
+}
+
+/// `arg` with each path under `cwd` shown relative to it: `cwd/` is dropped
+/// where it starts the argument or follows `=`, `:`, `,`, a quote, or
+/// whitespace, and a bare `cwd` (or `cwd/`) there becomes `.`. A longer
+/// sibling name such as `cwd-old` is left alone.
+fn relative_paths(arg: &str, cwd: &str) -> String {
+    let cwd = cwd.trim_end_matches('/');
+    if !cwd.starts_with('/') {
+        return arg.to_owned();
+    }
+    let is_boundary = |c: char| c.is_whitespace() || matches!(c, '=' | ':' | ',' | '\'' | '"');
+    let ends_segment = |text: &str| text.chars().next().is_none_or(is_boundary);
+    let mut shown = String::with_capacity(arg.len());
+    let mut rest = arg;
+    let mut at_start = true;
+    while let Some(c) = rest.chars().next() {
+        if at_start {
+            if let Some(after) = rest.strip_prefix(cwd) {
+                if ends_segment(after) {
+                    shown.push('.');
+                    rest = after;
+                    at_start = false;
+                    continue;
+                }
+                if let Some(inside) = after.strip_prefix('/') {
+                    if ends_segment(inside) {
+                        shown.push('.');
+                        rest = inside;
+                        at_start = false;
+                        continue;
+                    }
+                    if !inside.starts_with('/') {
+                        rest = inside;
+                        at_start = false;
+                        continue;
+                    }
+                }
+            }
+        }
+        shown.push(c);
+        at_start = is_boundary(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    shown
 }
 
 fn shell_quote(arg: &str) -> String {
@@ -663,9 +732,15 @@ mod activity_tests {
     use crate::redaction::Redactor;
 
     fn exec(argv: &[&str], secrets: &[&str]) -> String {
-        let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
-        Action::Exec(&argv, &Redactor::new(secrets.iter().copied())).to_string()
+        exec_in(None, argv, secrets)
     }
+
+    fn exec_in(cwd: Option<&str>, argv: &[&str], secrets: &[&str]) -> String {
+        let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+        Action::Exec(&argv, &Redactor::new(secrets.iter().copied()), cwd).to_string()
+    }
+
+    const CWD: Option<&str> = Some("/proj");
 
     fn line(action: &str, activity: Activity) -> String {
         let (mark, rest) = activity_line("claude", "soundcast", action, activity);
@@ -735,6 +810,96 @@ mod activity_tests {
         assert_eq!(
             terminal_text(&"x".repeat(121)),
             format!("{}…", "x".repeat(119))
+        );
+    }
+
+    #[test]
+    fn exec_shows_paths_relative_to_the_project() {
+        assert_eq!(
+            exec_in(CWD, &["bun", "/proj/src/main.ts"], &[]),
+            "exec bun src/main.ts"
+        );
+        assert_eq!(
+            exec_in(CWD, &["tool", "--config=/proj/x.json"], &[]),
+            "exec tool --config=x.json"
+        );
+        assert_eq!(
+            exec_in(CWD, &["sh", "-c", "cat /proj/a /proj/b,/proj/c"], &[]),
+            "exec sh -c 'cat a b,c'"
+        );
+        assert_eq!(
+            exec_in(CWD, &["ls", "/proj", "/proj/", "dir=/proj"], &[]),
+            "exec ls . . dir=."
+        );
+        assert_eq!(
+            exec_in(Some("/proj/"), &["cat", "/proj/a"], &[]),
+            "exec cat a"
+        );
+    }
+
+    #[test]
+    fn exec_leaves_paths_outside_the_project_alone() {
+        let outside = &[
+            "cp",
+            "/proj-old/x",
+            "/other/proj/y",
+            "a/proj/b",
+            "/proj//etc",
+        ];
+        let unchanged = "exec cp /proj-old/x /other/proj/y a/proj/b /proj//etc";
+        assert_eq!(exec_in(CWD, outside, &[]), unchanged);
+        // Unknown project or no cwd: arguments are shown as given.
+        assert_eq!(exec_in(None, outside, &[]), unchanged);
+        assert_eq!(
+            exec_in(None, &["bun", "/proj/src/main.ts"], &[]),
+            "exec bun /proj/src/main.ts"
+        );
+        assert_eq!(
+            exec_in(Some(""), &["bun", "/proj/src/main.ts"], &[]),
+            "exec bun /proj/src/main.ts"
+        );
+    }
+
+    #[test]
+    fn exec_relative_paths_keep_redaction_and_quoting() {
+        let secret = "hunter2-very-secret";
+        assert_eq!(
+            exec_in(CWD, &["cat", &format!("/proj/{secret}/a")], &[secret]),
+            "exec cat REDACTED/a"
+        );
+        // A secret that spans the cwd prefix is still caught on the original.
+        assert_eq!(
+            exec_in(CWD, &["cat", "/proj/key"], &["proj/key"]),
+            "exec cat /REDACTED"
+        );
+        // A secret split across arguments keeps the unshortened, redacted form.
+        assert_eq!(
+            exec_in(CWD, &["cat", "/proj/a", "open", "sesame"], &["open sesame"]),
+            "exec cat /proj/a REDACTED"
+        );
+        // A cwd with quotes and spaces cannot break quoting.
+        assert_eq!(
+            exec_in(
+                Some("/it's here"),
+                &["cat", "/it's here/a b", "/it's here/c"],
+                &[]
+            ),
+            "exec cat 'a b' c"
+        );
+    }
+
+    #[test]
+    fn exec_relative_paths_show_the_tail_of_long_paths() {
+        let cwd = "/Volumes/Treadstone/Repos/Playground/soundcast/soundcast";
+        let path =
+            format!("{cwd}/playground/gold/v3-additions/2026-12-02-statement-final-notes.ts");
+        assert_eq!(
+            exec_in(None, &["bun", &path], &[]),
+            "exec bun /Volumes/Treadstone/Repos/Playground/soundcast/soundcast/playground/gold/v3-additions/2026-12-02-statement-final-no…"
+        );
+        assert_eq!(
+            exec_in(Some(cwd), &["bun", &path], &[]),
+            "exec bun playground/gold/v3-additions/2026-12-02-statement-final-notes.ts"
         );
     }
 
